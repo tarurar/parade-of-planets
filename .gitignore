@@ -9,3 +9,9 @@ dist/
 build/
 .venv/
 docs/
+!/docs/
+/docs/**
+!/docs/agents/
+!/docs/agents/*.md
+!/docs/adr/
+!/docs/adr/*.md
