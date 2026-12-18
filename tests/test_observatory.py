@@ -10,7 +10,6 @@ from parade.model02 import (
     InvalidEpochError,
     InvalidOrbitalModelError,
     InvalidPhaseError,
-    available_phases,
     derive_epoch_key,
     pair_cycle,
 )
@@ -26,6 +25,10 @@ from parade.observatory import (
 CAFE_UNDER_STARS = "café under stars"
 CAFE_UNDER_STARS_DECOMPOSED = "cafe\u0301 under stars"
 ANOTHER_CONSTANT = "violet tide over quiet harbors"
+
+# Epoch result for `café under stars` in 2026, from the reference argon2 command-line tool:
+#   printf '%s' 'café under stars' | argon2 parade/02/y/2026 -id -t 1 -k 2097152 -p 4 -l 32 -v 13 -r
+CAFE_UNDER_STARS_2026 = bytes.fromhex("10c59c0da91774b636164253553344f11f56ea1a7290ae7ec61891097a87c484")
 
 JANUARY_2026_AVAILABLE = set(range(1, 32)) - {5, 12, 21, 22}
 
@@ -80,24 +83,28 @@ class TestInterpretPhase:
 
         assert body == "c"
 
+    @pytest.mark.parametrize("constant", [CAFE_UNDER_STARS, ANOTHER_CONSTANT])
     @pytest.mark.parametrize(
         ("epoch", "cycle", "phase"),
         [(epoch, cycle, phase) for epoch, cycle, phases in SILENT_PHASES for phase in phases],
     )
-    def test_rejects_silent_phase_without_epoch_calculation(self, epoch_calculations, epoch, cycle, phase):
+    def test_rejects_silent_phase_without_epoch_calculation(self, epoch_calculations, epoch, cycle, phase, constant):
         with pytest.raises(InvalidPhaseError) as excinfo:
-            interpret_phase(phase, epoch, cycle, ANOTHER_CONSTANT)
+            interpret_phase(phase, epoch, cycle, constant)
 
         assert excinfo.value.reason == "silent"
         assert epoch_calculations == []
 
+    @pytest.mark.parametrize("constant", [CAFE_UNDER_STARS, ANOTHER_CONSTANT])
     @pytest.mark.parametrize(
         ("phase", "epoch", "cycle"),
         [(0, 2026, 1), (32, 2026, 1), (29, 2026, 2), (29, 1900, 2), (30, 2028, 2), (31, 2026, 4)],
     )
-    def test_rejects_impossible_phase_without_epoch_calculation(self, epoch_calculations, phase, epoch, cycle):
+    def test_rejects_impossible_phase_without_epoch_calculation(
+        self, epoch_calculations, phase, epoch, cycle, constant
+    ):
         with pytest.raises(InvalidPhaseError) as excinfo:
-            interpret_phase(phase, epoch, cycle, ANOTHER_CONSTANT)
+            interpret_phase(phase, epoch, cycle, constant)
 
         assert excinfo.value.reason == "impossible"
         assert epoch_calculations == []
@@ -157,10 +164,16 @@ class TestAvailablePhasesUnderAnotherConstant:
         assert set(day_to_body) == JANUARY_2026_AVAILABLE
 
     @pytest.mark.parametrize("cycle", range(1, 13))
+    def test_keeps_the_reference_constant_days_in_every_cycle(self, another_epoch_key, cycle):
+        _, day_to_body = pair_cycle(another_epoch_key, 2026, cycle)
+        _, reference_day_to_body = pair_cycle(CAFE_UNDER_STARS_2026, 2026, cycle)
+
+        assert set(day_to_body) == set(reference_day_to_body)
+
+    @pytest.mark.parametrize("cycle", range(1, 13))
     def test_every_available_day_yields_one_catalog_body(self, another_epoch_key, cycle):
         _, day_to_body = pair_cycle(another_epoch_key, 2026, cycle)
 
-        assert set(day_to_body) == set(available_phases(2026, cycle))
         assert sorted(day_to_body.values()) == sorted(CONSTELLATION_CATALOG)
 
 
