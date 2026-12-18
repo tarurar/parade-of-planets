@@ -3,13 +3,17 @@
 import calendar
 import hashlib
 import hmac
-from typing import Literal
 
 from _argon2_cffi_bindings import lib
 from argon2.exceptions import HashingError
 from argon2.low_level import Type, error_to_str, hash_secret_raw
 
 from parade.catalog import CONSTELLATION_CATALOG
+from parade.errors import InsufficientMemoryError as InsufficientMemoryError
+from parade.errors import InvalidCycleError as InvalidCycleError
+from parade.errors import InvalidEpochError as InvalidEpochError
+from parade.errors import InvalidOrbitalModelError as InvalidOrbitalModelError
+from parade.errors import InvalidPhaseError as InvalidPhaseError
 
 ORBITAL_MODEL_02 = "02"
 MIN_EPOCH = 1
@@ -24,34 +28,6 @@ ARGON2_PARALLELISM = 4
 ARGON2_HASH_LEN = 32
 
 _MODEL_02_SPELLINGS = ("2", "02")
-
-PhaseRejection = Literal["impossible", "silent"]
-
-_PHASE_REJECTION_MESSAGES: dict[PhaseRejection, str] = {
-    "impossible": "Cycle {cycle} has no such day. Check the date on the ephemeris.",
-    "silent": "Cycle {cycle} has a silent phase that represents no celestial body.",
-}
-
-
-class InvalidOrbitalModelError(ValueError):
-    """The orbital model is missing or unsupported."""
-
-
-class InvalidEpochError(ValueError):
-    """The epoch is not a Gregorian year from 0001 through 9999."""
-
-
-class InvalidCycleError(ValueError):
-    """The cycle is not a month from 1 through 12."""
-
-
-class InvalidPhaseError(ValueError):
-    """The phase is not an available day of its cycle. The message names the cycle, never the day."""
-
-    def __init__(self, cycle: int, reason: PhaseRejection) -> None:
-        super().__init__(_PHASE_REJECTION_MESSAGES[reason].format(cycle=cycle))
-        self.cycle = cycle
-        self.reason = reason
 
 
 def parse_orbital_model(model: str | int) -> str:
@@ -109,10 +85,6 @@ def validate_phase(phase: int, epoch: int, cycle: int, *, orbital_model: str | i
     if phase not in available_phases(epoch, cycle, orbital_model=orbital_model):
         raise InvalidPhaseError(cycle, "silent")
     return phase
-
-
-class InsufficientMemoryError(MemoryError):
-    """The computer cannot allocate the memory orbital model 02 requires."""
 
 
 _MEMORY_ALLOCATION_FAILURE = error_to_str(lib.ARGON2_MEMORY_ALLOCATION_ERROR)
