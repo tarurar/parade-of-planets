@@ -139,6 +139,12 @@ class FakeKernel32:
         self.input_mode = mode | kept_echo
         return 1
 
+    def FlushConsoleInputBuffer(self, handle: int) -> int:
+        if handle != _CONSOLE_INPUT:
+            return 0
+        self._typed_units.clear()
+        return 1
+
     def ReadConsoleW(self, handle: int, buffer, count: int, read, control) -> int:
         if handle != _CONSOLE_INPUT:
             return 0

@@ -1,0 +1,501 @@
+"""Leaving the observer's terminal as it was, however an observation ends.
+
+Every ending restores the input settings and then the previous screen: a
+completed observation, cancellation with Ctrl-C or Ctrl-D, a termination
+request from the system and an unexpected failure. No diagnostic repeats an
+entry, a reading or the text of an exception, and nothing typed ahead reaches
+the next program. A later session, in the same process or a new one, knows
+nothing of an earlier one, so it can neither show nor detect a reused epoch.
+
+Real terminal sessions use the module entry point, which behaves like the
+installed command (see test_cli). Each runs the full orbital model 02
+calculation at most once.
+"""
+
+from __future__ import annotations
+
+import signal
+import sys
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from parade import observatory
+from parade.cli import main
+from parade.terminal import PosixTerminalBackend, WindowsTerminalBackend
+from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FakeKernel32
+from tests.fake_terminal import FakeTerminalBackend, keystrokes
+from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
+
+if sys.platform != "win32":
+    from tests.pty_harness import (
+        ENTER,
+        LEAVE,
+        QUERY,
+        TerminalDevice,
+        TerminalSession,
+        VirtualTerminal,
+        termios,
+    )
+    from tests.test_protected_sessions import SHELL, _environment, _files, _shows, _workspace
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
+
+CONSTANT = CAFE_UNDER_STARS
+SENTINEL = "secret sentinel boom"
+TYPEAHEAD = "fictional-typeahead-42"
+OBSERVATION_CANCELLED = "Observation cancelled.\n"
+UNEXPECTED_FAILURE = "Unexpected failure. The observatory stopped.\n"
+RESULTS_FOOTER = "\nPress Enter to exit"
+RESTORED = ["enter", "hide", "restore", "leave"]
+
+TERMINATE = "TERMINATE"
+BREAK = "BREAK"
+
+ENTRIES = {
+    "observe": ["02", "2026", "1", CONSTANT, CONSTANT, "c"],
+    "interpret": ["02", "2026", "3", CONSTANT, "9"],
+    "chart": ["02", "2026", CONSTANT, CONSTANT, "cat"],
+    "read": ["02", "2026", CONSTANT, "24,9,9"],
+}
+COMMANDS = list(ENTRIES)
+
+# "uat" at the epoch and constant of the reference chart "cat": u is January 31 in the reference observations.
+LATER_CHART = ["02", "2026", CONSTANT, CONSTANT, "uat"]
+LATER_CHART_SCREEN = (
+    "Orbital model: 02\n"
+    "Epoch: 2026\n"
+    "Gravitational constant: \n"
+    "Confirm gravitational constant: \n"
+    "Constellation for epoch 2026: \n"
+    "Observation results\n\n"
+    "Epoch 2026    Orbital model 02\n"
+    "January     31\n"
+    "February     9\n"
+    "March        9\n" + RESULTS_FOOTER
+)
+
+MODULE_PARADE = [sys.executable, "-m", "parade"]
+# The module entry point, with an epoch calculation that fails carrying the constant in its message.
+FAILING_PARADE = [
+    sys.executable,
+    "-c",
+    "import sys\n"
+    "from parade import observatory\n"
+    "from parade.cli import main\n"
+    "def fail(normalized_constant_bytes, epoch, **kwargs):\n"
+    f"    raise RuntimeError('{SENTINEL}: ' + normalized_constant_bytes.decode())\n"
+    "observatory.derive_epoch_key = fail\n"
+    "sys.exit(main())\n",
+]
+
+
+class _InterruptibleBackend(FakeTerminalBackend):
+    """A fake terminal whose session can also end by a termination request or an unexpected fault.
+
+    The key ``TERMINATE`` stands for the system asking the observatory to stop.
+    The key ``BREAK`` stands for a fault whose message carries private text.
+    """
+
+    def read_key(self) -> str:
+        key = super().read_key()
+        if key == TERMINATE:
+            signal.raise_signal(signal.SIGTERM)
+            return super().read_key()
+        if key == BREAK:
+            raise RuntimeError(f"{SENTINEL}: {CONSTANT}")
+        return key
+
+
+class _RepeatedTerminationBackend(_InterruptibleBackend):
+    """A terminal whose observer asks again to stop while the screen is being restored."""
+
+    def leave_alternate_screen(self) -> None:
+        signal.raise_signal(signal.SIGTERM)
+        super().leave_alternate_screen()
+
+
+@pytest.fixture
+def epoch_calculations(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Serve the recorded 2026 epoch result for the reference constant and list each epoch calculated."""
+    calculations: list[int] = []
+
+    def calculate(normalized_constant_bytes: bytes, epoch: int, **kwargs: object) -> bytes:
+        assert (normalized_constant_bytes, epoch) == (CONSTANT.encode(), 2026)
+        calculations.append(epoch)
+        return CAFE_UNDER_STARS_2026
+
+    monkeypatch.setattr(observatory, "derive_epoch_key", calculate)
+    return calculations
+
+
+@pytest.fixture
+def termination_requests() -> Iterator[list[int]]:
+    """Record termination requests reaching the handler in place before the observatory, instead of ending pytest."""
+    requests: list[int] = []
+    previous = signal.signal(signal.SIGTERM, lambda signum, frame: requests.append(signum))
+    yield requests
+    signal.signal(signal.SIGTERM, previous)
+
+
+def _fail(normalized_constant_bytes: bytes, epoch: int, **kwargs: object) -> bytes:
+    raise RuntimeError(f"{SENTINEL}: {normalized_constant_bytes.decode()}")
+
+
+def _request_termination(normalized_constant_bytes: bytes, epoch: int, **kwargs: object) -> bytes:
+    signal.raise_signal(signal.SIGTERM)
+    raise AssertionError("The observatory kept calculating after a termination request.")
+
+
+def _typing_the_constant(entries: list[str]) -> list[str]:
+    """Keys up to the middle of the hidden gravitational constant."""
+    return keystrokes(*entries[: entries.index(CONSTANT)]) + list(CONSTANT[:8])
+
+
+def _reading_shown(entries: list[str]) -> list[str]:
+    """Keys up to the requested reading on the alternate screen."""
+    return keystrokes(*entries)
+
+
+MOMENTS = {"typing the constant": _typing_the_constant, "reading shown": _reading_shown}
+INTERRUPTIONS = {
+    "ctrl-c": ("CTRL_C", 130, OBSERVATION_CANCELLED),
+    "ctrl-d": ("EOF", 130, OBSERVATION_CANCELLED),
+    "termination request": (TERMINATE, 143, OBSERVATION_CANCELLED),
+    "unexpected failure": (BREAK, 1, UNEXPECTED_FAILURE),
+}
+
+
+@dataclass(frozen=True)
+class Ended:
+    status: int
+    stdout: str
+    stderr: str
+    backend: FakeTerminalBackend
+
+
+def _end(capsys: pytest.CaptureFixture[str], command: str, backend: FakeTerminalBackend) -> Ended:
+    status = main([command], terminal=lambda: backend)
+
+    captured = capsys.readouterr()
+    return Ended(status, captured.out, captured.err, backend)
+
+
+@pytest.mark.usefixtures("epoch_calculations", "termination_requests")
+class TestEveryEndingRestoresTheTerminal:
+    @pytest.mark.parametrize("command", COMMANDS)
+    def test_completed_observation_restores_input_then_the_screen(self, capsys, command):
+        backend = _InterruptibleBackend(keys=[*keystrokes(*ENTRIES[command]), "ENTER"])
+
+        ended = _end(capsys, command, backend)
+
+        assert ended.status == 0
+        assert (ended.stdout, ended.stderr) == ("", "")
+        assert backend.requests == RESTORED
+        assert backend.normal_screen == ""
+        assert not backend.on_alternate_screen
+        assert not backend.input_hidden
+
+    @pytest.mark.parametrize("command", COMMANDS)
+    @pytest.mark.parametrize("moment", list(MOMENTS))
+    @pytest.mark.parametrize("interruption", list(INTERRUPTIONS))
+    def test_interrupted_observation_restores_input_then_the_screen(self, capsys, command, moment, interruption):
+        key, status, diagnostic = INTERRUPTIONS[interruption]
+        backend = _InterruptibleBackend(keys=[*MOMENTS[moment](ENTRIES[command]), key])
+
+        ended = _end(capsys, command, backend)
+
+        assert ended.status == status
+        assert ended.stdout == ""
+        assert ended.stderr == diagnostic
+        assert backend.requests == RESTORED
+        assert backend.normal_screen == ""
+        assert not backend.on_alternate_screen
+        assert not backend.input_hidden
+
+
+@pytest.mark.usefixtures("epoch_calculations")
+class TestTerminationRequest:
+    @pytest.mark.parametrize("ending", [["ENTER"], [TERMINATE]], ids=["completed", "terminated"])
+    def test_earlier_handler_is_back_after_the_observation(self, capsys, termination_requests, ending):
+        backend = _InterruptibleBackend(keys=keystrokes(*ENTRIES["interpret"]) + ending)
+        _end(capsys, "interpret", backend)
+
+        signal.raise_signal(signal.SIGTERM)
+
+        assert termination_requests == [signal.SIGTERM]
+
+    def test_repeated_request_does_not_interrupt_the_restoration(self, capsys, termination_requests):
+        backend = _RepeatedTerminationBackend(keys=[*keystrokes(*ENTRIES["interpret"]), TERMINATE])
+
+        ended = _end(capsys, "interpret", backend)
+
+        assert ended.status == 143
+        assert ended.stderr == OBSERVATION_CANCELLED
+        assert backend.requests == RESTORED
+        assert not backend.on_alternate_screen
+        assert termination_requests == []
+
+    def test_help_leaves_the_handler_alone(self, capsys, termination_requests):
+        main(["--help"])
+
+        signal.raise_signal(signal.SIGTERM)
+
+        assert termination_requests == [signal.SIGTERM]
+
+
+@pytest.mark.usefixtures("epoch_calculations")
+class TestFailedRestoration:
+    def test_failed_input_restoration_still_leaves_the_alternate_screen(self, capsys):
+        backend = FakeTerminalBackend(
+            failures={"restore": OSError(SENTINEL)}, keys=[*keystrokes(*ENTRIES["read"]), "ENTER"]
+        )
+
+        ended = _end(capsys, "read", backend)
+
+        assert ended.status == 1
+        assert ended.stdout == ""
+        assert ended.stderr == UNEXPECTED_FAILURE
+        assert backend.requests == RESTORED
+        assert not backend.on_alternate_screen
+
+    def test_failed_screen_restoration_is_reported_without_details(self, capsys):
+        backend = FakeTerminalBackend(
+            failures={"leave": OSError(SENTINEL)}, keys=[*keystrokes(*ENTRIES["read"]), "ENTER"]
+        )
+
+        ended = _end(capsys, "read", backend)
+
+        assert ended.status == 1
+        assert ended.stdout == ""
+        assert ended.stderr == UNEXPECTED_FAILURE
+        assert backend.requests == RESTORED
+        assert not backend.input_hidden
+
+
+INTERPRET_TYPED = f"02\r2026\r3\r{CONSTANT}\r9\r"
+
+
+@posix_only
+@pytest.mark.usefixtures("termination_requests")
+class TestTypingLeftUnreadAtAPosixTerminal:
+    def _interpret(self, typed: str) -> tuple[int, bytes, int, VirtualTerminal]:
+        terminal = VirtualTerminal("supported")
+        with TerminalDevice(terminal) as device:
+            device.type_when_shown("Orbital model: ", typed)
+            status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            unread = device.read_input(0.2)
+            lflag = termios.tcgetattr(device.fd)[3]
+        return status, unread, lflag, terminal
+
+    def test_typing_after_ctrl_d_never_reaches_the_next_program(self, capsys):
+        typed = f"02\r2026\r3\r{CONSTANT[:8]}\x04{CONSTANT[8:]}\r9\r{TYPEAHEAD}\r"
+
+        status, unread, lflag, terminal = self._interpret(typed)
+
+        assert status == 130
+        assert capsys.readouterr().err == OBSERVATION_CANCELLED
+        assert unread == b""
+        assert lflag & termios.ECHO
+        assert lflag & termios.ICANON
+        assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert terminal.normal_screen == ""
+
+    @pytest.mark.parametrize(
+        ("calculation", "status", "diagnostic"),
+        [(_request_termination, 143, OBSERVATION_CANCELLED), (_fail, 1, UNEXPECTED_FAILURE)],
+        ids=["termination request", "unexpected failure"],
+    )
+    def test_typing_ahead_of_a_stopped_calculation_never_reaches_the_next_program(
+        self, capsys, monkeypatch, calculation, status, diagnostic
+    ):
+        monkeypatch.setattr(observatory, "derive_epoch_key", calculation)
+
+        ended, unread, lflag, terminal = self._interpret(f"{INTERPRET_TYPED}{TYPEAHEAD}\r")
+
+        captured = capsys.readouterr()
+        assert ended == status
+        assert (captured.out, captured.err) == ("", diagnostic)
+        assert unread == b""
+        assert lflag & termios.ECHO
+        assert lflag & termios.ICANON
+        assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert terminal.normal_screen == ""
+
+
+class TestTypingLeftUnreadAtAWindowsConsole:
+    def test_typing_ahead_of_a_failed_calculation_never_reaches_the_next_program(self, capsys, monkeypatch):
+        monkeypatch.setattr(observatory, "derive_epoch_key", _fail)
+        console = FakeKernel32(typed=f"{INTERPRET_TYPED}{TYPEAHEAD}\r")
+
+        status = main(["interpret"], terminal=lambda: WindowsTerminalBackend(console))
+
+        assert status == 1
+        assert capsys.readouterr().err == UNEXPECTED_FAILURE
+        assert console.unread == ""
+        assert console.input_mode == DEFAULT_INPUT_MODE
+        assert console.shows_original_buffer
+
+
+@pytest.mark.usefixtures("termination_requests")
+class TestLaterSessionInTheSameProcess:
+    @pytest.mark.parametrize(
+        "ending",
+        ["ENTER", "CTRL_C", "EOF", TERMINATE, BREAK],
+        ids=["completed", "ctrl-c", "ctrl-d", "termination request", "unexpected failure"],
+    )
+    def test_knows_nothing_of_the_earlier_observation(self, capsys, epoch_calculations, ending):
+        main(["chart"], terminal=lambda: _InterruptibleBackend(keys=[*keystrokes(*ENTRIES["chart"]), ending]))
+        capsys.readouterr()
+        earlier_calculations = list(epoch_calculations)
+        later = _InterruptibleBackend(keys=[*keystrokes(*LATER_CHART), "ENTER"])
+
+        ended = _end(capsys, "chart", later)
+
+        assert earlier_calculations == [2026]
+        assert ended.status == 0
+        assert (ended.stdout, ended.stderr) == ("", "")
+        assert later.screen == LATER_CHART_SCREEN
+        assert epoch_calculations == [2026, 2026]
+
+
+# Real terminal sessions.
+
+Entries = list[tuple[str, str]]
+Ending = Callable[["TerminalSession"], None]
+
+CHART_PROMPTS = [
+    "Orbital model: ",
+    "Epoch: ",
+    "Gravitational constant: ",
+    "Confirm gravitational constant: ",
+    "Constellation for epoch 2026: ",
+]
+INTERPRET_PROMPTS = ["Orbital model: ", "Epoch: ", "Cycle: ", "Gravitational constant: ", "Phase: "]
+
+
+def _submitted(prompts: list[str], entries: list[str]) -> Entries:
+    return [(prompt, f"{entry}\r") for prompt, entry in zip(prompts, entries, strict=True)]
+
+
+CHART_UNTIL_THE_CONSTANT = [*_submitted(CHART_PROMPTS[:2], ENTRIES["chart"][:2]), (CHART_PROMPTS[2], CONSTANT[:8])]
+CHART_CAT = _submitted(CHART_PROMPTS, ENTRIES["chart"])
+
+
+def _dismiss(session: TerminalSession) -> None:
+    session.wait_for(_shows(RESULTS_FOOTER))
+    session.type("\r")
+
+
+def _ctrl_c(session: TerminalSession) -> None:
+    session.type("\x03")
+
+
+def _ctrl_d(session: TerminalSession) -> None:
+    session.type("\x04")
+
+
+def _terminate(session: TerminalSession) -> None:
+    session.send_signal(signal.SIGTERM)
+
+
+def _terminate_reading(session: TerminalSession) -> None:
+    session.wait_for(_shows(RESULTS_FOOTER))
+    _terminate(session)
+
+
+def _let_it_fail(session: TerminalSession) -> None:
+    pass
+
+
+@dataclass(frozen=True)
+class Run:
+    status: int
+    terminal: VirtualTerminal
+    lflag: int
+
+
+def _run(argv: list[str], workspace: Path, entries: Entries, end: Ending) -> Run:
+    """Type each entry once its prompt appears, end the session and wait for the command to exit."""
+    terminal = VirtualTerminal("supported", normal_screen=SHELL)
+    with TerminalSession(argv, terminal, cwd=workspace, env=_environment(workspace)) as session:
+        for prompt, keys in entries:
+            session.wait_for(_shows(prompt))
+            session.type(keys)
+        end(session)
+        status = session.wait()
+        lflag = session.input_settings()[3]
+    return Run(status, terminal, lflag)
+
+
+@posix_only
+class TestRealTerminal:
+    @pytest.mark.parametrize(
+        ("end", "status"),
+        [(_ctrl_c, 130), (_ctrl_d, 130), (_terminate, 143)],
+        ids=["ctrl-c", "ctrl-d", "termination request"],
+    )
+    def test_cancelling_while_typing_the_constant_restores_the_terminal(self, tmp_path, end, status):
+        workspace = _workspace(tmp_path)
+
+        run = _run([*MODULE_PARADE, "chart"], workspace, CHART_UNTIL_THE_CONSTANT, end)
+
+        assert run.status == status
+        assert run.terminal.normal_screen == SHELL + OBSERVATION_CANCELLED
+        assert run.terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert run.lflag & termios.ECHO
+        assert run.lflag & termios.ICANON
+        assert _files(workspace) == {}
+
+    def test_termination_request_while_the_reading_is_shown_restores_the_terminal(self, tmp_path):
+        workspace = _workspace(tmp_path)
+
+        run = _run([*MODULE_PARADE, "chart"], workspace, CHART_CAT, _terminate_reading)
+
+        assert run.status == 143
+        assert run.terminal.normal_screen == SHELL + OBSERVATION_CANCELLED
+        assert run.terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert run.lflag & termios.ECHO
+        assert run.lflag & termios.ICANON
+        assert _files(workspace) == {}
+
+    def test_unexpected_failure_restores_the_terminal_without_details(self, tmp_path):
+        workspace = _workspace(tmp_path)
+        entries = _submitted(INTERPRET_PROMPTS, ENTRIES["interpret"])
+
+        run = _run([*FAILING_PARADE, "interpret"], workspace, entries, _let_it_fail)
+
+        assert run.status == 1
+        assert run.terminal.normal_screen == SHELL + UNEXPECTED_FAILURE
+        assert run.terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert run.lflag & termios.ECHO
+        assert run.lflag & termios.ICANON
+        assert _files(workspace) == {}
+
+
+@posix_only
+class TestLaterProcess:
+    @pytest.mark.parametrize(
+        ("argv", "entries", "end"),
+        [
+            (MODULE_PARADE, CHART_CAT, _dismiss),
+            (MODULE_PARADE, CHART_UNTIL_THE_CONSTANT, _ctrl_c),
+            (MODULE_PARADE, CHART_UNTIL_THE_CONSTANT, _terminate),
+            (FAILING_PARADE, CHART_CAT, _let_it_fail),
+        ],
+        ids=["completed", "cancelled", "terminated", "failed"],
+    )
+    def test_charts_the_same_epoch_and_constant_knowing_nothing_of_the_earlier_session(
+        self, tmp_path, argv, entries, end
+    ):
+        workspace = _workspace(tmp_path)
+        _run([*argv, "chart"], workspace, entries, end)
+
+        later = _run([*MODULE_PARADE, "chart"], workspace, _submitted(CHART_PROMPTS, LATER_CHART), _dismiss)
+
+        assert later.status == 0
+        assert later.terminal.alternate_screen == LATER_CHART_SCREEN
+        assert later.terminal.normal_screen == SHELL
+        assert _files(workspace) == {}
