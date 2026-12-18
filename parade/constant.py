@@ -9,6 +9,15 @@ from parade.errors import WeakGravitationalConstantError
 # The shortest constant, in NFC characters, accepted for a new observation.
 MIN_NEW_CONSTANT_LENGTH = 16
 
+# The longest sequence, in NFC characters, whose repetition throughout a new constant is declined.
+MAX_REPEATED_SEQUENCE_LENGTH = 8
+
+_REPETITION_MESSAGES = {
+    "whitespace_only": "Gravitational constant must contain more than whitespace.",
+    "repeated_character": "Gravitational constant must not repeat one character throughout.",
+    "repeated_sequence": "Gravitational constant must not repeat a short sequence throughout.",
+}
+
 # Unassigned code points (Unicode stabilized strings) and lone surrogates,
 # which have no UTF-8 encoding.
 _UNSUPPORTED_CATEGORIES = frozenset({"Cn", "Cs"})
@@ -31,7 +40,22 @@ def validate_new_gravitational_constant(phrase: str) -> str:
         raise WeakGravitationalConstantError(
             f"Gravitational constant must be at least {MIN_NEW_CONSTANT_LENGTH} characters.", reason="too_short"
         )
+    repetition = _repetition(text)
+    if repetition is not None:
+        raise WeakGravitationalConstantError(_REPETITION_MESSAGES[repetition], reason=repetition)
     return text
+
+
+def _repetition(text: str) -> str | None:
+    """How the text merely repeats itself throughout, if it does."""
+    if text.isspace():
+        return "whitespace_only"
+    if len(set(text)) == 1:
+        return "repeated_character"
+    longest = min(MAX_REPEATED_SEQUENCE_LENGTH, len(text) // 2)
+    if any(text[length:] == text[:-length] for length in range(2, longest + 1)):
+        return "repeated_sequence"
+    return None
 
 
 def constants_match(first: str, second: str) -> bool:
