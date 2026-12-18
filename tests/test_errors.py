@@ -77,3 +77,8 @@ class TestSafeMessages:
 
         assert str(error) == "Choose a longer gravitational constant."
         assert error.reason == "too_short"
+
+    def test_alternate_screen_error_tells_the_observer_what_to_do(self):
+        error = AlternateScreenRequiredError()
+
+        assert str(error) == "Alternate screen required. Run this command in a terminal that supports it."

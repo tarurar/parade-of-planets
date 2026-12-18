@@ -1,0 +1,279 @@
+"""A pseudo-terminal that behaves like the observer's terminal emulator.
+
+``VirtualTerminal`` models just enough of an xterm-compatible terminal to
+tell the normal screen from the alternate screen and to answer the DECRQM
+query for mode 1049. Its ``alt_screen_mode`` reproduces terminals that
+switch and confirm, ignore the switch (xterm ``titeInhibit``), do not
+recognize the mode, or switch without answering the query.
+
+``TerminalSession`` runs a command on a pseudo-terminal wired to a
+``VirtualTerminal``. ``TerminalDevice`` serves a ``VirtualTerminal`` on a
+pseudo-terminal in this process, for code that takes file descriptors.
+Tests can type into either one and inspect both screens afterwards.
+"""
+
+from __future__ import annotations
+
+import codecs
+import os
+import re
+import select
+import struct
+import subprocess
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+import pytest
+
+pty = pytest.importorskip("pty")
+fcntl = pytest.importorskip("fcntl")
+termios = pytest.importorskip("termios")
+
+AltScreenMode = Literal["supported", "ignored", "unrecognized", "silent"]
+
+ENTER = "enter"
+QUERY = "query"
+LEAVE = "leave"
+
+_SEQUENCE = re.compile(rb"\x1b(?:\[([0-?]*)([ -/]*)([@-~])|[^\[])", re.DOTALL)
+_PARTIAL_SEQUENCE = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*)?\Z")
+_SWITCHES = {"supported": True, "ignored": False, "unrecognized": False, "silent": True}
+_REPORT = b"\x1b[?1049;%d$y"
+_READ_SIZE = 4096
+_QUIET = 0.1
+
+
+class VirtualTerminal:
+    """The screens an observer sees, and the replies their terminal sends back."""
+
+    def __init__(
+        self,
+        alt_screen_mode: AltScreenMode = "supported",
+        *,
+        normal_screen: str = "",
+        report: bytes | None = None,
+    ) -> None:
+        """Start on the normal screen showing ``normal_screen``.
+
+        ``report`` replaces the mode's own answer to every mode 1049 query.
+        """
+        self.alt_screen_mode = alt_screen_mode
+        self.on_alternate_screen = False
+        self.alternate_screen_requests: list[str] = []
+        self._report = report
+        self._screens = {False: normal_screen, True: ""}
+        self._pending = b""
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    @property
+    def normal_screen(self) -> str:
+        """Everything written while the normal screen was active."""
+        return self._screens[False].replace("\r\n", "\n")
+
+    @property
+    def alternate_screen(self) -> str:
+        """Everything written since the alternate screen was last entered."""
+        return self._screens[True].replace("\r\n", "\n")
+
+    def feed(self, output: bytes) -> bytes:
+        """Display the program's output and return the terminal's replies."""
+        self._pending += output
+        replies = b""
+        while self._pending:
+            if not self._pending.startswith(b"\x1b"):
+                text, escape, rest = self._pending.partition(b"\x1b")
+                self._show(text)
+                self._pending = escape + rest
+                continue
+            sequence = _SEQUENCE.match(self._pending)
+            if sequence is None:
+                if _PARTIAL_SEQUENCE.match(self._pending):
+                    break
+                self._pending = self._pending[1:]
+                continue
+            self._pending = self._pending[sequence.end() :]
+            replies += self._control(*sequence.groups())
+        return replies
+
+    def _show(self, text: bytes) -> None:
+        self._screens[self.on_alternate_screen] += self._decoder.decode(text)
+
+    def _control(self, parameters: bytes | None, intermediates: bytes | None, final: bytes | None) -> bytes:
+        if parameters != b"?1049":
+            return b""
+        match intermediates, final:
+            case b"", b"h":
+                self._enter()
+            case b"", b"l":
+                self._leave()
+            case b"$", b"p":
+                return self._answer_query()
+        return b""
+
+    def _enter(self) -> None:
+        self.alternate_screen_requests.append(ENTER)
+        if _SWITCHES[self.alt_screen_mode]:
+            self.on_alternate_screen = True
+            self._screens[True] = ""
+
+    def _leave(self) -> None:
+        self.alternate_screen_requests.append(LEAVE)
+        self.on_alternate_screen = False
+
+    def _answer_query(self) -> bytes:
+        self.alternate_screen_requests.append(QUERY)
+        if self._report is not None:
+            return self._report
+        match self.alt_screen_mode:
+            case "supported":
+                return _REPORT % (1 if self.on_alternate_screen else 2)
+            case "ignored":
+                return _REPORT % 2
+            case "unrecognized":
+                return _REPORT % 0
+        return b""
+
+
+def _open_pty(columns: int, rows: int) -> tuple[int, int]:
+    controller, device = pty.openpty()
+    fcntl.ioctl(device, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+    return controller, device
+
+
+def _relay(controller: int, terminal: VirtualTerminal, timeout: float) -> bool:
+    """Pass one read of program output to the terminal. Return False once the program side is closed."""
+    readable, _, _ = select.select([controller], [], [], max(timeout, 0))
+    if not readable:
+        return True
+    try:
+        output = os.read(controller, _READ_SIZE)
+    except OSError:
+        return False
+    if not output:
+        return False
+    replies = terminal.feed(output)
+    if replies:
+        os.write(controller, replies)
+    return True
+
+
+class TerminalSession:
+    """A command running on a pseudo-terminal displayed by a ``VirtualTerminal``.
+
+    Standard error always goes to the terminal, as it would for an observer.
+    Pass ``stdin`` bytes or a ``stdout`` path to redirect that stream instead.
+    """
+
+    def __init__(
+        self,
+        argv: Sequence[str],
+        terminal: VirtualTerminal,
+        *,
+        cwd: Path,
+        env: Mapping[str, str] | None = None,
+        stdin: bytes | None = None,
+        stdout: Path | None = None,
+        columns: int = 80,
+        rows: int = 24,
+    ) -> None:
+        self.terminal = terminal
+        self._controller, device = _open_pty(columns, rows)
+        output = None if stdout is None else stdout.open("wb")
+        try:
+            self._process = subprocess.Popen(
+                list(argv),
+                stdin=device if stdin is None else subprocess.PIPE,
+                stdout=device if output is None else output,
+                stderr=device,
+                cwd=cwd,
+                env=None if env is None else dict(env),
+                start_new_session=True,
+            )
+        finally:
+            os.close(device)
+            if output is not None:
+                output.close()
+        if self._process.stdin is not None:
+            self._process.stdin.write(stdin or b"")
+            self._process.stdin.close()
+        self._open = True
+
+    def __enter__(self) -> TerminalSession:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def type(self, text: str) -> None:
+        """Send keystrokes as the observer would type them."""
+        os.write(self._controller, text.encode())
+
+    def wait_for(self, condition: Callable[[VirtualTerminal], bool], timeout: float = 10.0) -> None:
+        """Keep displaying output until ``condition`` holds for the terminal."""
+        deadline = time.monotonic() + timeout
+        while not condition(self.terminal):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._open:
+                raise AssertionError("The terminal never reached the expected state.")
+            self._open = _relay(self._controller, self.terminal, remaining)
+
+    def wait(self, timeout: float = 30.0) -> int:
+        """Display output until the command exits and return its exit status."""
+        deadline = time.monotonic() + timeout
+        while self._open:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError("The command did not finish in time.")
+            self._open = _relay(self._controller, self.terminal, remaining)
+        return self._process.wait(max(deadline - time.monotonic(), 0))
+
+    def close(self) -> None:
+        """Stop the command if it is still running and release the pseudo-terminal."""
+        if self._process.poll() is None:
+            self._process.kill()
+            self._process.wait()
+        os.close(self._controller)
+
+
+def run_in_terminal(argv: Sequence[str], terminal: VirtualTerminal, **options: Any) -> int:
+    """Run a command to completion on ``terminal`` and return its exit status."""
+    with TerminalSession(argv, terminal, **options) as session:
+        return session.wait()
+
+
+class TerminalDevice:
+    """A pseudo-terminal whose far end a ``VirtualTerminal`` answers from a background thread.
+
+    ``fd`` is the device end, for code under test that reads and writes file
+    descriptors. Leaving the context displays any remaining output.
+    """
+
+    def __init__(self, terminal: VirtualTerminal, *, columns: int = 80, rows: int = 24) -> None:
+        self.terminal = terminal
+        self._controller, self.fd = _open_pty(columns, rows)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def __enter__(self) -> TerminalDevice:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._stop.set()
+        self._thread.join()
+        os.close(self.fd)
+        os.close(self._controller)
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            _relay(self._controller, self.terminal, _QUIET)
+        while _relay_available(self._controller, self.terminal):
+            pass
+
+
+def _relay_available(controller: int, terminal: VirtualTerminal) -> bool:
+    readable, _, _ = select.select([controller], [], [], _QUIET)
+    return bool(readable) and _relay(controller, terminal, 0)

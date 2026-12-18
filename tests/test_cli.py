@@ -14,8 +14,11 @@ from pathlib import Path
 import pytest
 
 from parade.cli import main
+from tests.fake_terminal import FakeTerminalBackend
 
 SENTINEL = "fictional-sentinel-phrase-42"
+ALTERNATE_SCREEN_REQUIRED = "Alternate screen required. Run this command in a terminal that supports it.\n"
+SESSION_UNAVAILABLE = "Observation sessions are not available in this version of the observatory.\n"
 COMMANDS = ["observe", "interpret", "chart", "read"]
 HELP_FLAGS = ["-h", "--help"]
 
@@ -187,6 +190,39 @@ class TestEntryPointsAgree:
             module.stdout,
             module.stderr,
         )
+
+
+class TestAlternateScreenRequirement:
+    @pytest.mark.parametrize("command", COMMANDS)
+    def test_unconfirmed_alternate_screen_stops_before_the_observation(self, capsys, command):
+        backend = FakeTerminalBackend(confirms=False)
+
+        status = main([command], terminal=lambda: backend)
+
+        captured = capsys.readouterr()
+        assert status != 0
+        assert captured.out == ""
+        assert captured.err == ALTERNATE_SCREEN_REQUIRED
+        assert backend.requests == ["enter", "leave"]
+
+    @pytest.mark.parametrize("command", COMMANDS)
+    def test_observation_starts_on_the_confirmed_alternate_screen(self, capsys, command):
+        backend = FakeTerminalBackend(confirms=True)
+
+        main([command], terminal=lambda: backend)
+
+        captured = capsys.readouterr()
+        assert captured.err == SESSION_UNAVAILABLE
+        assert backend.requests == ["enter", "leave"]
+        assert not backend.on_alternate_screen
+
+    @pytest.mark.parametrize("arguments", [[], *HELP_INVOCATIONS, *FAILED_LAUNCHES])
+    def test_help_and_failed_launches_leave_the_terminal_alone(self, capsys, arguments):
+        backend = FakeTerminalBackend()
+
+        main(arguments, terminal=lambda: backend)
+
+        assert backend.requests == []
 
 
 class _FailingStream:
