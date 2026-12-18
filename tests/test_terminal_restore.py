@@ -55,19 +55,20 @@ TERMINATE = "TERMINATE"
 BREAK = "BREAK"
 
 ENTRIES = {
-    "observe": ["02", "2026", "1", CONSTANT, "c"],
+    "observe": ["02", "2026", "1", CONSTANT, CONSTANT, "c"],
     "interpret": ["02", "2026", "3", CONSTANT, "9"],
-    "chart": ["02", "2026", CONSTANT, "cat"],
+    "chart": ["02", "2026", CONSTANT, CONSTANT, "cat"],
     "read": ["02", "2026", CONSTANT, "24,9,9"],
 }
 COMMANDS = list(ENTRIES)
 
 # "uat" at the epoch and constant of the reference chart "cat": u is January 31 in the reference observations.
-LATER_CHART = ["02", "2026", CONSTANT, "uat"]
+LATER_CHART = ["02", "2026", CONSTANT, CONSTANT, "uat"]
 LATER_CHART_SCREEN = (
     "Orbital model: 02\n"
     "Epoch: 2026\n"
     "Gravitational constant: \n"
+    "Confirm gravitational constant: \n"
     "Constellation for epoch 2026: \n"
     "Observation results\n\n"
     "Epoch 2026    Orbital model 02\n"
@@ -365,7 +366,13 @@ class TestLaterSessionInTheSameProcess:
 Entries = list[tuple[str, str]]
 Ending = Callable[["TerminalSession"], None]
 
-CHART_PROMPTS = ["Orbital model: ", "Epoch: ", "Gravitational constant: ", "Constellation for epoch 2026: "]
+CHART_PROMPTS = [
+    "Orbital model: ",
+    "Epoch: ",
+    "Gravitational constant: ",
+    "Confirm gravitational constant: ",
+    "Constellation for epoch 2026: ",
+]
 INTERPRET_PROMPTS = ["Orbital model: ", "Epoch: ", "Cycle: ", "Gravitational constant: ", "Phase: "]
 
 
