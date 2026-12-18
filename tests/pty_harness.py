@@ -63,6 +63,7 @@ class VirtualTerminal:
         self.alt_screen_mode = alt_screen_mode
         self.on_alternate_screen = False
         self.alternate_screen_requests: list[str] = []
+        self.erasures: list[bool] = []
         self._report = report
         self._screens = {False: normal_screen, True: ""}
         self._pending = b""
@@ -75,7 +76,7 @@ class VirtualTerminal:
 
     @property
     def alternate_screen(self) -> str:
-        """Everything written since the alternate screen was last entered."""
+        """Everything written since the alternate screen was last entered, erased or not."""
         return self._screens[True].replace("\r\n", "\n")
 
     def feed(self, output: bytes) -> bytes:
@@ -102,6 +103,8 @@ class VirtualTerminal:
         self._screens[self.on_alternate_screen] += self._decoder.decode(text)
 
     def _control(self, parameters: bytes | None, intermediates: bytes | None, final: bytes | None) -> bytes:
+        if (parameters, intermediates, final) == (b"2", b"", b"J"):
+            self.erasures.append(self.on_alternate_screen)
         if parameters != b"?1049":
             return b""
         match intermediates, final:
@@ -292,9 +295,25 @@ class TerminalDevice:
         os.close(self.fd)
         os.close(self._controller)
 
-    def type(self, text: str) -> None:
-        """Send keystrokes as the observer would type them."""
-        os.write(self._controller, text.encode())
+    def type(self, keys: str | bytes) -> None:
+        """Send keystrokes as the observer would type them, or raw bytes as a terminal might."""
+        os.write(self._controller, keys.encode() if isinstance(keys, str) else keys)
+
+    def type_when_shown(self, prompt: str, keys: str | bytes, timeout: float = 10.0) -> threading.Thread:
+        """Type ``keys`` from a background thread once the alternate screen ends with ``prompt``.
+
+        The keys go out after ``timeout`` regardless, so the code under test never waits forever.
+        """
+
+        def observer() -> None:
+            deadline = time.monotonic() + timeout
+            while not self.terminal.alternate_screen.endswith(prompt) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.type(keys)
+
+        thread = threading.Thread(target=observer, daemon=True)
+        thread.start()
+        return thread
 
     def read_input(self, timeout: float = 2.0) -> bytes:
         """Read what is waiting on the device end, as the code under test would."""

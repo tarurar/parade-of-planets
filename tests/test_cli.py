@@ -19,7 +19,8 @@ from tests.fake_terminal import FakeTerminalBackend
 SENTINEL = "fictional-sentinel-phrase-42"
 ALTERNATE_SCREEN_REQUIRED = "Alternate screen required. Run this command in a terminal that supports it.\n"
 HIDDEN_INPUT_REQUIRED = "Hidden input required. Run this command in a terminal that can hide input.\n"
-SESSION_UNAVAILABLE = "Observation sessions are not available in this version of the observatory.\n"
+OBSERVATION_CANCELLED = "Observation cancelled.\n"
+FIRST_PROMPT = "Orbital model: "
 COMMANDS = ["observe", "interpret", "chart", "read"]
 HELP_FLAGS = ["-h", "--help"]
 
@@ -207,13 +208,16 @@ class TestTerminalProtections:
         assert not backend.on_alternate_screen
 
     @pytest.mark.parametrize("command", COMMANDS)
-    def test_observation_starts_on_the_confirmed_alternate_screen(self, capsys, command):
+    def test_observation_prompts_on_the_confirmed_alternate_screen(self, capsys, command):
         backend = FakeTerminalBackend(confirms=True)
 
-        main([command], terminal=lambda: backend)
+        status = main([command], terminal=lambda: backend)
 
         captured = capsys.readouterr()
-        assert captured.err == SESSION_UNAVAILABLE
+        assert status == 130
+        assert backend.screen == FIRST_PROMPT
+        assert captured.out == ""
+        assert captured.err == OBSERVATION_CANCELLED
         assert not backend.on_alternate_screen
         assert not backend.input_hidden
 

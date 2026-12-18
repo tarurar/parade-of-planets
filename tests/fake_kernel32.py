@@ -7,16 +7,21 @@ a buffer, that refuse the switch or a cursor move, or that report success
 without showing the new buffer. Further flags reproduce redirected standard
 input and consoles that cannot read or change the input mode, keep echoing
 after reporting success, or cannot report the mode once echo is off.
+
+``typed`` holds what the observer types, delivered one UTF-16 code unit
+per read. Each buffer keeps the text written to it until it is erased.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 
 STD_INPUT_HANDLE = -10
 STD_OUTPUT_HANDLE = -11
 INVALID_HANDLE_VALUE = 2**64 - 1
 ENABLE_ECHO_INPUT = 0x0004
+ENABLE_LINE_INPUT = 0x0002
 DEFAULT_INPUT_MODE = 0x01F7  # processed, line and echo input, mouse, insert, quick edit, extended flags, auto position
 _REDIRECTED_OUTPUT = 7
 _REDIRECTED_INPUT = 8
@@ -28,6 +33,12 @@ _CONSOLE_INPUT = 12
 class ScreenBuffer:
     cursor: tuple[int, int] = (0, 0)
     size: tuple[int, int] = (80, 25)
+    window: tuple[int, int] = (80, 25)
+    written: bytearray = field(default_factory=bytearray)
+
+    @property
+    def text(self) -> str:
+        return self.written.decode("utf-16-le", "surrogatepass")
 
 
 @dataclass
@@ -47,6 +58,10 @@ class FakeKernel32:
     disables_echo: bool = True
     reports_hidden_input: bool = True
     input_mode: int = DEFAULT_INPUT_MODE
+    typed: str = ""
+    writes_console: bool = True
+    write_limit: int = 2**31
+    window: tuple[int, int] = (80, 25)
     buffers: dict[int, ScreenBuffer] = field(default_factory=dict)
     aliases: dict[int, int] = field(default_factory=dict)
     closed: list[int] = field(default_factory=list)
@@ -54,11 +69,31 @@ class FakeKernel32:
     _next_handle: int = 100
 
     def __post_init__(self) -> None:
-        self.buffers[_ORIGINAL] = ScreenBuffer(cursor=self.original_cursor)
+        self.buffers[_ORIGINAL] = ScreenBuffer(cursor=self.original_cursor, window=self.window)
+        encoded = self.typed.encode("utf-16-le", "surrogatepass")
+        self._typed_units = deque(
+            encoded[i : i + 2].decode("utf-16-le", "surrogatepass") for i in range(0, len(encoded), 2)
+        )
 
     @property
     def shows_original_buffer(self) -> bool:
         return self.active == _ORIGINAL
+
+    @property
+    def original_buffer(self) -> ScreenBuffer:
+        return self.buffers[_ORIGINAL]
+
+    @property
+    def created_buffers(self) -> list[ScreenBuffer]:
+        return [buffer for handle, buffer in self.buffers.items() if handle != _ORIGINAL]
+
+    @property
+    def shown_buffer(self) -> ScreenBuffer:
+        return self.buffers[self.active]
+
+    @property
+    def unread(self) -> str:
+        return "".join(self._typed_units)
 
     @property
     def open_handles(self) -> set[int]:
@@ -84,19 +119,47 @@ class FakeKernel32:
         self.input_mode = mode | kept_echo
         return 1
 
+    def ReadConsoleW(self, handle: int, buffer, count: int, read, control) -> int:
+        if handle != _CONSOLE_INPUT or not self._typed_units:
+            return 0
+        buffer[0] = self._typed_units.popleft()
+        read.contents.value = 1
+        return 1
+
+    def WriteConsoleW(self, handle: int, text: str, count: int, written, reserved) -> int:
+        buffer = self._buffer(handle)
+        if buffer is None or not self.writes_console:
+            return 0
+        units = min(count, self.write_limit)
+        buffer.written += text.encode("utf-16-le", "surrogatepass")[: 2 * units]
+        written.contents.value = units
+        return 1
+
+    def FillConsoleOutputCharacterW(self, handle: int, character: str, length: int, origin, written) -> int:
+        buffer = self._buffer(handle)
+        if buffer is None or not self.writes_console:
+            return 0
+        if character == " " and (origin.X, origin.Y) == (0, 0) and length >= buffer.size[0] * buffer.size[1]:
+            buffer.written.clear()
+        written.contents.value = length
+        return 1
+
     def GetConsoleScreenBufferInfo(self, handle: int, info) -> int:
         buffer = self._buffer(handle)
         if buffer is None:
             return 0
         info.contents.dwSize.X, info.contents.dwSize.Y = buffer.size
         info.contents.dwCursorPosition.X, info.contents.dwCursorPosition.Y = buffer.cursor
+        window = info.contents.srWindow
+        window.Left, window.Top = 0, 0
+        window.Right, window.Bottom = buffer.window[0] - 1, buffer.window[1] - 1
         return 1
 
     def CreateConsoleScreenBuffer(self, access, share, security, flags, data) -> int:
         if not self.creates_buffers:
             return INVALID_HANDLE_VALUE
         handle = self._new_handle()
-        self.buffers[handle] = ScreenBuffer()
+        self.buffers[handle] = ScreenBuffer(window=self.window)
         return handle
 
     def SetConsoleActiveScreenBuffer(self, handle: int) -> int:

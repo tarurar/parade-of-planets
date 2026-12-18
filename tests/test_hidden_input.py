@@ -22,7 +22,14 @@ from tests.pty_harness import (
     termios,
 )
 from tests.test_alternate_screen import _installed_parade_print, _parade
-from tests.test_cli import ALTERNATE_SCREEN_REQUIRED, COMMANDS, HELP_INVOCATIONS, HIDDEN_INPUT_REQUIRED
+from tests.test_cli import (
+    ALTERNATE_SCREEN_REQUIRED,
+    COMMANDS,
+    FIRST_PROMPT,
+    HELP_INVOCATIONS,
+    HIDDEN_INPUT_REQUIRED,
+    OBSERVATION_CANCELLED,
+)
 
 SHELL = "observer@fictional-observatory:~$ "
 ENTRY = "fictional-sentinel-phrase-42"
@@ -113,11 +120,15 @@ class TestPosixTerminal:
 
         with TerminalDevice(terminal) as device:
             before = termios.tcgetattr(device.fd)
-            main([command], terminal=_observe_on(_posix_terminal(device)))
+            device.type_when_shown(FIRST_PROMPT, "\x04")
+            status = main([command], terminal=_observe_on(_posix_terminal(device)))
             after = termios.tcgetattr(device.fd)
 
-        assert capsys.readouterr().err == "Observation sessions are not available in this version of the observatory.\n"
+        assert status == 130
+        assert capsys.readouterr().err == OBSERVATION_CANCELLED
         assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert terminal.alternate_screen == FIRST_PROMPT
+        assert terminal.normal_screen == SHELL
         assert not terminal.on_alternate_screen
         assert after == before
 
@@ -175,9 +186,12 @@ class TestWindowsConsole:
     def test_confirmed_protections_start_the_session_and_restore_the_console(self, capsys, command):
         console = FakeKernel32()
 
-        main([command], terminal=_observe_on(WindowsTerminalBackend(console)))
+        status = main([command], terminal=_observe_on(WindowsTerminalBackend(console)))
 
-        assert capsys.readouterr().err == "Observation sessions are not available in this version of the observatory.\n"
+        assert status == 130
+        assert capsys.readouterr().err == OBSERVATION_CANCELLED
+        assert [buffer.text for buffer in console.created_buffers] == [FIRST_PROMPT]
+        assert console.original_buffer.text == ""
         assert console.shows_original_buffer
         assert console.open_handles == set()
         assert console.input_mode == DEFAULT_INPUT_MODE
@@ -193,14 +207,19 @@ class TestWindowsConsole:
 
 class TestEntryPoint:
     @pytest.mark.parametrize("command", COMMANDS)
-    def test_session_turns_echo_back_on_before_exiting(self, tmp_path, command):
+    def test_session_turns_echo_and_line_buffering_back_on_before_exiting(self, tmp_path, command):
         terminal = VirtualTerminal("supported", normal_screen=SHELL)
 
         with TerminalSession(_parade(command), terminal, cwd=tmp_path) as session:
+            session.wait_for(lambda shown: shown.alternate_screen.endswith(FIRST_PROMPT))
+            during = session.input_settings()
+            session.type("\x03")
             session.wait()
-            settings = session.input_settings()
+            after = session.input_settings()
 
-        assert settings[3] & termios.ECHO
+        assert not during[3] & (termios.ECHO | termios.ICANON)
+        assert after[3] & termios.ECHO
+        assert after[3] & termios.ICANON
 
     @pytest.mark.parametrize("command", COMMANDS)
     def test_entries_in_a_redirected_file_stay_unread(self, tmp_path, command):
