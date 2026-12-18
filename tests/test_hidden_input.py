@@ -29,6 +29,7 @@ from tests.test_cli import (
     HELP_INVOCATIONS,
     HIDDEN_INPUT_REQUIRED,
     OBSERVATION_CANCELLED,
+    OPENING,
 )
 
 SHELL = "observer@fictional-observatory:~$ "
@@ -127,7 +128,7 @@ class TestPosixTerminal:
         assert status == 130
         assert capsys.readouterr().err == OBSERVATION_CANCELLED
         assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
-        assert terminal.alternate_screen == FIRST_PROMPT
+        assert terminal.alternate_screen == OPENING[command] + FIRST_PROMPT
         assert terminal.normal_screen == SHELL
         assert not terminal.on_alternate_screen
         assert after == before
@@ -190,7 +191,7 @@ class TestWindowsConsole:
 
         assert status == 130
         assert capsys.readouterr().err == OBSERVATION_CANCELLED
-        assert [buffer.text for buffer in console.created_buffers] == [FIRST_PROMPT]
+        assert [buffer.text for buffer in console.created_buffers] == [OPENING[command] + FIRST_PROMPT]
         assert console.original_buffer.text == ""
         assert console.shows_original_buffer
         assert console.open_handles == set()

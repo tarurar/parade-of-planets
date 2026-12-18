@@ -10,6 +10,7 @@ from parade import observatory
 from parade.cli import main
 from parade.errors import InsufficientMemoryError
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
+from tests.test_cli import EPOCH_REMINDER, OPENING
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026, CAFE_UNDER_STARS_DECOMPOSED
 
 COMMANDS = ["observe", "interpret", "chart", "read"]
@@ -75,7 +76,7 @@ class TestObserve:
 
         assert session.status == 0
         assert session.screen == (
-            "Orbital model: 02\n"
+            EPOCH_REMINDER + "Orbital model: 02\n"
             "Epoch: 2026\n"
             "Cycle: 1\n"
             "Gravitational constant: \n"
@@ -148,7 +149,7 @@ class TestChart:
 
         assert session.status == 0
         assert session.screen == (
-            "Orbital model: 02\n"
+            EPOCH_REMINDER + "Orbital model: 02\n"
             "Epoch: 2026\n"
             "Gravitational constant: \n"
             "Confirm gravitational constant: \n"
@@ -221,7 +222,9 @@ class TestSharedPrompts:
     def test_unsupported_orbital_model_asks_to_check_the_heading(self, capsys, command, entry):
         session = _session(capsys, command, keystrokes(entry, "02"))
 
-        assert session.screen.startswith(f"Orbital model: {entry}\n{MODEL_CORRECTION}Orbital model: 02\nEpoch: ")
+        assert session.screen.startswith(
+            f"{OPENING[command]}Orbital model: {entry}\n{MODEL_CORRECTION}Orbital model: 02\nEpoch: "
+        )
 
     @pytest.mark.parametrize("command", COMMANDS)
     @pytest.mark.parametrize("entry", ["0", "0000", "10000", "-1", "abc", "20 26", ""])

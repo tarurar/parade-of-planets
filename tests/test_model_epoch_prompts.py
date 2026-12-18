@@ -18,7 +18,7 @@ from parade.session import run_chart, run_interpret, run_observe, run_read
 from parade.terminal import ProtectedTerminal
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
 from tests.pty_harness import TerminalSession, VirtualTerminal
-from tests.test_cli import ENTRY_POINTS
+from tests.test_cli import ENTRY_POINTS, OPENING
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
 
 RUNS: dict[str, Callable[[ProtectedTerminal], None]] = {
@@ -143,7 +143,7 @@ class TestOrbitalModel:
     def test_both_spellings_give_the_reference_observation(self, capsys, epoch_calculations, command, model):
         session = _session(capsys, command, _reference_keys(command, model))
 
-        assert session.screen.startswith(f"Orbital model: {model}\nEpoch: 2026\n")
+        assert session.screen.startswith(f"{OPENING[command]}Orbital model: {model}\nEpoch: 2026\n")
         assert session.screen.endswith(_reference_results(command))
         assert epoch_calculations == [2026]
 
@@ -154,7 +154,9 @@ class TestOrbitalModel:
 
         session = _session(capsys, command, keys)
 
-        assert session.screen.startswith(f"Orbital model: {entry}\n{MODEL_CORRECTION}Orbital model: 02\nEpoch: 2026\n")
+        assert session.screen.startswith(
+            f"{OPENING[command]}Orbital model: {entry}\n{MODEL_CORRECTION}Orbital model: 02\nEpoch: 2026\n"
+        )
         assert session.screen.endswith(_reference_results(command))
         assert epoch_calculations == [2026]
 
@@ -163,7 +165,7 @@ class TestOrbitalModel:
     def test_unsupported_model_starts_no_observation(self, capsys, epoch_calculations, command, entry):
         session = _session(capsys, command, keystrokes(entry), ending=EOFError)
 
-        assert session.screen == f"Orbital model: {entry}\n{MODEL_CORRECTION}Orbital model: "
+        assert session.screen == f"{OPENING[command]}Orbital model: {entry}\n{MODEL_CORRECTION}Orbital model: "
         assert epoch_calculations == []
 
     @pytest.mark.parametrize("command", COMMANDS)
@@ -184,7 +186,7 @@ class TestEpoch:
 
         session = _session(capsys, command, [*keystrokes("02", entry, *entries), "ENTER"])
 
-        assert session.screen.startswith(f"Orbital model: 02\nEpoch: {entry}\n")
+        assert session.screen.startswith(f"{OPENING[command]}Orbital model: 02\nEpoch: {entry}\n")
         assert f"Observation results\n\n{first_row}" in session.screen
         assert session.screen.endswith(RESULTS_FOOTER)
         assert epoch_calculations == [epoch]
@@ -203,14 +205,16 @@ class TestEpoch:
         session = _session(capsys, command, keystrokes("02", entry, *[CAFE_UNDER_STARS] * constants, ""))
 
         constant_prompts = "Gravitational constant: \n" + "Confirm gravitational constant: \n" * (constants - 1)
-        assert session.screen == f"Orbital model: 02\nEpoch: {entry}\n{constant_prompts}{prompt}\n"
+        assert session.screen == f"{OPENING[command]}Orbital model: 02\nEpoch: {entry}\n{constant_prompts}{prompt}\n"
 
     @pytest.mark.parametrize("command", COMMANDS)
     @pytest.mark.parametrize("entry", YEARS_OUTSIDE_THE_CALENDAR + NOT_A_YEAR)
     def test_epoch_outside_the_calendar_is_corrected(self, capsys, epoch_calculations, command, entry):
         session = _session(capsys, command, _reference_keys(command, "02", entry))
 
-        assert session.screen.startswith(f"Orbital model: 02\nEpoch: {entry}\n{EPOCH_CORRECTION}Epoch: 2026\n")
+        assert session.screen.startswith(
+            f"{OPENING[command]}Orbital model: 02\nEpoch: {entry}\n{EPOCH_CORRECTION}Epoch: 2026\n"
+        )
         assert session.screen.endswith(_reference_results(command))
         assert epoch_calculations == [2026]
 
@@ -219,7 +223,7 @@ class TestEpoch:
     def test_rejected_epoch_starts_no_observation(self, capsys, epoch_calculations, command, entry):
         session = _session(capsys, command, keystrokes("02", entry), ending=EOFError)
 
-        assert session.screen == f"Orbital model: 02\nEpoch: {entry}\n{EPOCH_CORRECTION}Epoch: "
+        assert session.screen == f"{OPENING[command]}Orbital model: 02\nEpoch: {entry}\n{EPOCH_CORRECTION}Epoch: "
         assert epoch_calculations == []
 
     @pytest.mark.parametrize("command", COMMANDS)
@@ -265,7 +269,7 @@ class TestAtTheTerminal:
 
         assert status == 130
         assert terminal.alternate_screen == (
-            f"Orbital model: \n{MODEL_CORRECTION}"
+            f"{OPENING[command]}Orbital model: \n{MODEL_CORRECTION}"
             f"Orbital model: {MODEL_SENTINEL}\n{MODEL_CORRECTION}"
             f"Orbital model: {model}\n"
             f"Epoch: 10000\n{EPOCH_CORRECTION}"

@@ -13,7 +13,14 @@ from pathlib import Path
 import pytest
 
 from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal, run_in_terminal, termios
-from tests.test_cli import ALTERNATE_SCREEN_REQUIRED, COMMANDS, ENTRY_POINTS, OBSERVATION_CANCELLED
+from tests.test_cli import (
+    ALTERNATE_SCREEN_REQUIRED,
+    COMMANDS,
+    ENTRY_POINTS,
+    EPOCH_REMINDER,
+    OBSERVATION_CANCELLED,
+    OPENING,
+)
 
 SHELL = "observer@fictional-observatory:~$ "
 CONSTANT = "café under stars"
@@ -55,7 +62,7 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
             ("Confirm gravitational constant: ", CONSTANT),
             ("Celestial body: ", "c"),
         ],
-        "Orbital model: 02\n"
+        EPOCH_REMINDER + "Orbital model: 02\n"
         "Epoch: 2026\n"
         "Cycle: 1\n"
         "Gravitational constant: \n"
@@ -88,7 +95,7 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
             ("Confirm gravitational constant: ", CONSTANT),
             ("Constellation for epoch 2026: ", "cat"),
         ],
-        "Orbital model: 02\n"
+        EPOCH_REMINDER + "Orbital model: 02\n"
         "Epoch: 2026\n"
         "Gravitational constant: \n"
         "Confirm gravitational constant: \n"
@@ -227,7 +234,9 @@ class TestCancelledObservation:
             status = session.wait()
 
         assert status == 130
-        assert terminal.alternate_screen == "Orbital model: 02\nEpoch: 2026\nGravitational constant: "
+        assert (
+            terminal.alternate_screen == OPENING[command] + "Orbital model: 02\nEpoch: 2026\nGravitational constant: "
+        )
         assert terminal.normal_screen == SHELL + OBSERVATION_CANCELLED
         assert _files(workspace) == {}
 
