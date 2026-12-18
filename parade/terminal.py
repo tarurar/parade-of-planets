@@ -313,13 +313,13 @@ class PosixTerminalBackend:
     Hidden input counts only when the input settings, read back after turning
     echo off, show neither echo nor newline echo. Redirected input never counts.
     Hidden input also turns line buffering off, so keys arrive one at a time.
-    Restoring the input settings after confirmed hidden input discards typing
-    not yet read.
 
     During the observation the same query confirms the alternate screen
     again. Hidden input must still hold, so the reply arrives at once and
     unechoed, and the input settings stay untouched. Keys the observer types
     before or after the reply stay queued, in order, for ``read_key``.
+    Restoring the input settings after confirmed hidden input discards typing
+    not yet read, whether the terminal or the backend still holds it.
     """
 
     def __init__(self, input_fd: int = 0, output_fd: int = 1, *, reply_timeout: float = _REPLY_TIMEOUT) -> None:
@@ -375,6 +375,7 @@ class PosixTerminalBackend:
         if self._original_input is not None:
             self._restore_settings(self._original_input)
             termios.tcflush(self._input_fd, termios.TCIFLUSH)
+            self._unread, self._typed_ahead = None, b""
 
     def read_key(self) -> str:
         byte = self._read_byte()

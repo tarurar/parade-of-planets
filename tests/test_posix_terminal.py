@@ -801,6 +801,21 @@ class TestProtectedEntryDuringTheObservation:
         assert terminal.alternate_screen == f"Gravitational constant: {ENTRY}\n"
         assert terminal.normal_screen == PROMPT
 
+    def test_keys_held_back_by_a_check_are_discarded_with_the_session(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            backend = _backend(device)
+            with pytest.raises(EOFError), ProtectedTerminal(backend) as protected:
+                device.type(f"c\x04{ENTRY}\r")  # arrives before the checks' replies, which hold it back
+                protected.read_hidden_line("Gravitational constant: ")
+            with ProtectedTerminal(backend) as later:
+                device.type("02\r")
+                entry = later.read_visible_line("Orbital model: ")
+
+        assert entry == "02"
+        assert ENTRY not in terminal.alternate_screen + terminal.normal_screen
+
     def test_alternate_screen_dropped_while_waiting_stops_before_echoing(self):
         terminal = VirtualTerminal("supported", normal_screen=PROMPT)
 
