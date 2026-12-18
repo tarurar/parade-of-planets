@@ -76,14 +76,15 @@ parade chart
 ```
 
 Enter the orbital model printed on the ephemeris, the epoch, the
-gravitational constant and the constellation. Typing `02`, `2026`,
-`café under stars` and `cat` leaves this on the alternate screen, with the
-last two entries hidden:
+gravitational constant, its confirmation and the constellation. Typing
+`02`, `2026`, `café under stars` twice and `cat` leaves this on the
+alternate screen, with the last three entries hidden:
 
 ```text
 Orbital model: 02
 Epoch: 2026
 Gravitational constant:
+Confirm gravitational constant:
 Constellation for epoch 2026:
 ```
 
@@ -126,9 +127,10 @@ and trailing voids stay visible.
 parade observe
 ```
 
-Enter the orbital model, epoch, cycle, hidden gravitational constant and
-hidden celestial body. For cycle `1` and the body `c` in 2026 the result
-is `Epoch 2026    Cycle 1    Phase 24`. The body itself is never shown.
+Enter the orbital model, epoch, cycle, hidden gravitational constant, its
+hidden confirmation and the hidden celestial body. For cycle `1` and the
+body `c` in 2026 the result is `Epoch 2026    Cycle 1    Phase 24`. The
+body itself is never shown.
 
 ### Interpret one phase
 
@@ -182,6 +184,11 @@ Each call performs the 2 GiB epoch calculation once.
 - A character the observatory's Unicode version does not know stops the
   observation without showing the character or the phrase. Update the
   observatory and keep the orbital model printed on the chart.
+- `observe` and `chart` need at least 16 characters after NFC, with no
+  required capitals, digits or punctuation, and ask for the constant again
+  to confirm it. If the two entries differ, both are asked for again.
+- `interpret` and `read` ask once, with no minimum length or confirmation,
+  so an existing chart stays readable.
 
 ## Development Setup
 

@@ -3,8 +3,10 @@
 Each command asks for its entries in a ``ProtectedTerminal``. The orbital
 model, epoch, cycle and marked phases are typed visibly on the alternate
 screen. The gravitational constant, a celestial body and a constellation
-are typed hidden and never shown. A correctable entry is asked for again
-with a message that names the field or cycle but never quotes the entry.
+are typed hidden and never shown. A new observation asks for the constant
+and a confirmation; reading an existing chart asks for it once. A
+correctable entry is asked for again with a message that names the field
+or cycle but never quotes the entry.
 Results appear only on the alternate screen, until the observer presses
 Enter.
 """
@@ -15,8 +17,12 @@ import re
 from collections.abc import Callable, Sequence
 
 from parade.catalog import CONSTELLATION_CATALOG, validate_celestial_body
-from parade.constant import normalize_gravitational_constant_text
-from parade.errors import ParadeError
+from parade.constant import (
+    constants_match,
+    normalize_gravitational_constant_text,
+    validate_new_gravitational_constant,
+)
+from parade.errors import ParadeError, WeakGravitationalConstantError
 from parade.model02 import MAX_CYCLE, parse_orbital_model, validate_cycle, validate_epoch, validate_phase
 from parade.observatory import chart_constellation, interpret_phase, observe_phase, read_constellation_chart
 from parade.terminal import ProtectedTerminal
@@ -40,6 +46,7 @@ _WHOLE_NUMBER = re.compile(r"[0-9]{1,9}")
 _ENTER_ONE_BODY = "Enter one celestial body: a lowercase letter from a to z, or a space for a void."
 _ENTER_CONSTELLATION = "Enter one to twelve celestial bodies: lowercase letters from a to z, or spaces for voids."
 _ENTER_PHASES = "Enter one to twelve marked days separated by commas, such as 24,9,9."
+_CONSTANTS_DIFFER = "Gravitational constants do not match. Enter both again."
 
 
 def run_observe(terminal: ProtectedTerminal) -> None:
@@ -47,7 +54,7 @@ def run_observe(terminal: ProtectedTerminal) -> None:
     model = prompt_orbital_model(terminal)
     epoch = prompt_epoch(terminal)
     cycle = prompt_cycle(terminal)
-    constant = prompt_gravitational_constant(terminal)
+    constant = prompt_new_gravitational_constant(terminal)
     body = prompt_celestial_body(terminal)
     phase = observe_phase(body, epoch, cycle, constant, orbital_model=model)
     show_observation_results(terminal, [f"Epoch {epoch:04d}    Cycle {cycle}    Phase {phase}"])
@@ -68,7 +75,7 @@ def run_chart(terminal: ProtectedTerminal) -> None:
     """List the phase to mark in each cycle for a constellation, without showing the constellation."""
     model = prompt_orbital_model(terminal)
     epoch = prompt_epoch(terminal)
-    constant = prompt_gravitational_constant(terminal)
+    constant = prompt_new_gravitational_constant(terminal)
     constellation = prompt_constellation(terminal, epoch)
     if constellation is None:
         return
@@ -109,6 +116,19 @@ def prompt_gravitational_constant(terminal: ProtectedTerminal) -> str:
     constant = terminal.read_hidden_line("Gravitational constant: ")
     normalize_gravitational_constant_text(constant)
     return constant
+
+
+def prompt_new_gravitational_constant(terminal: ProtectedTerminal) -> str:
+    """Ask for a hidden constant for a new observation and a hidden confirmation until the two match.
+
+    A constant too weak for a new observation is asked for again. On a mismatch both entries are
+    asked for again. A character this release cannot read, in either entry, stops the session.
+    """
+    while True:
+        constant = _prompt_eligible_constant(terminal)
+        if constants_match(constant, terminal.read_hidden_line("Confirm gravitational constant: ")):
+            return constant
+        terminal.write_line(_CONSTANTS_DIFFER)
 
 
 def prompt_celestial_body(terminal: ProtectedTerminal) -> str:
@@ -155,6 +175,15 @@ def _ask[T](terminal: ProtectedTerminal, prompt: str, parse: Callable[[str], T],
         try:
             return parse(entry)
         except ParadeError as rejection:
+            terminal.write_line(str(rejection))
+
+
+def _prompt_eligible_constant(terminal: ProtectedTerminal) -> str:
+    """Ask until the hidden entry is eligible for a new observation. Never quotes a rejected entry."""
+    while True:
+        try:
+            return validate_new_gravitational_constant(terminal.read_hidden_line("Gravitational constant: "))
+        except WeakGravitationalConstantError as rejection:
             terminal.write_line(str(rejection))
 
 
