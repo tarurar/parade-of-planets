@@ -3,7 +3,7 @@
 import hmac
 import unicodedata
 
-from parade.errors import UnsupportedUnicodeError
+from parade.errors import UnsupportedUnicodeError as UnsupportedUnicodeError
 
 # Unassigned code points (Unicode stabilized strings) and lone surrogates,
 # which have no UTF-8 encoding.

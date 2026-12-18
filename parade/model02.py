@@ -3,12 +3,10 @@
 import calendar
 import hashlib
 
-from parade.errors import (
-    InvalidCycleError,
-    InvalidEpochError,
-    InvalidOrbitalModelError,
-    InvalidPhaseError,
-)
+from parade.errors import InvalidCycleError as InvalidCycleError
+from parade.errors import InvalidEpochError as InvalidEpochError
+from parade.errors import InvalidOrbitalModelError as InvalidOrbitalModelError
+from parade.errors import InvalidPhaseError as InvalidPhaseError
 
 ORBITAL_MODEL_02 = "02"
 MIN_EPOCH = 1
