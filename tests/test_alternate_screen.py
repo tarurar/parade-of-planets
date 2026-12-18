@@ -50,7 +50,9 @@ class TestConfirmedAlternateScreen:
 
         status = cancel_at_first_prompt(_parade(command), terminal, cwd=tmp_path)
 
-        assert terminal.alternate_screen_requests == [ENTER, QUERY, QUERY, LEAVE]
+        # Each text shown confirms the alternate screen again: the reminder, if any, and the first prompt.
+        rechecks = [QUERY for shown in (OPENING[command], FIRST_PROMPT) if shown]
+        assert terminal.alternate_screen_requests == [ENTER, QUERY, *rechecks, LEAVE]
         assert not terminal.on_alternate_screen
         assert terminal.alternate_screen == OPENING[command] + FIRST_PROMPT
         assert terminal.normal_screen == SHELL + OBSERVATION_CANCELLED

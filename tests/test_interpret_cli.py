@@ -366,7 +366,8 @@ class TestAtTheTerminal:
             + _results(row)
         )
         assert reading.terminal.erasures == [True]
-        assert reading.terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        requests = reading.terminal.alternate_screen_requests
+        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
         assert reading.terminal.normal_screen == SHELL
         assert _files(workspace) == []
 

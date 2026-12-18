@@ -12,6 +12,7 @@ from parade.cli import main
 from parade.terminal import TerminalBackend, WindowsTerminalBackend
 from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FakeKernel32
 from tests.fake_terminal import ALTERNATE_SCREEN_LOST, HIDDEN_INPUT_LOST, FakeTerminalBackend, keystrokes
+from tests.test_cli import EPOCH_REMINDER
 from tests.test_session import REFERENCE_EPOCH_RESULTS
 
 CONSTANT = "café under stars"
@@ -33,7 +34,7 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
             ("Confirm gravitational constant: ", CONSTANT),
             ("Celestial body: ", "c"),
         ],
-        "Orbital model: 02\n"
+        EPOCH_REMINDER + "Orbital model: 02\n"
         "Epoch: 2026\n"
         "Cycle: 1\n"
         "Gravitational constant: \n"
@@ -66,7 +67,7 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
             ("Confirm gravitational constant: ", CONSTANT),
             ("Constellation for epoch 2026: ", "cat"),
         ],
-        "Orbital model: 02\n"
+        EPOCH_REMINDER + "Orbital model: 02\n"
         "Epoch: 2026\n"
         "Gravitational constant: \n"
         "Confirm gravitational constant: \n"
