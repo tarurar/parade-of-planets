@@ -25,13 +25,26 @@ _MONTH_ABBR = [
 
 _WEEKDAY_HEADERS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
 
+_MIN_EPOCH = 1
+_MAX_EPOCH = 9999
+
 _MARGIN = 15 * mm
 _YEAR_GAP = 8 * mm
 _MONTH_COLS = 4
 _MONTH_ROWS = 3
 
 
+def validate_epoch_range(start_year: int, num_years: int) -> None:
+    """Reject a request unless its first and last epochs fall within 0001 through 9999."""
+    if num_years < 1:
+        raise ValueError("Epoch count must be at least 1.")
+    last_year = start_year + num_years - 1
+    if not _MIN_EPOCH <= start_year <= last_year <= _MAX_EPOCH:
+        raise ValueError("First and last epochs must be between 0001 and 9999.")
+
+
 def render_ephemeris_pdf(start_year: int, num_years: int, output_path: str) -> None:
+    validate_epoch_range(start_year, num_years)
     page_width, page_height = A4
     total_pages = math.ceil(num_years / 2)
     c = Canvas(output_path, pagesize=A4)

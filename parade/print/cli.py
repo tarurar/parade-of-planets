@@ -3,7 +3,7 @@
 import argparse
 import sys
 
-from parade.print.renderer import render_ephemeris_pdf
+from parade.print.renderer import render_ephemeris_pdf, validate_epoch_range
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -43,8 +43,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _handle_print(args: argparse.Namespace) -> None:
-    if args.years < 1:
-        print("Epoch count must be at least 1", file=sys.stderr)
+    try:
+        validate_epoch_range(args.start, args.years)
+    except ValueError as error:
+        print(error, file=sys.stderr)
         sys.exit(1)
 
     output = args.output or _default_filename(args.start, args.years)
