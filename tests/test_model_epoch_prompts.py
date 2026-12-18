@@ -46,11 +46,12 @@ TOO_MANY_DIGITS = pytest.param("9" * 5000, id="5000-nines")
 NOT_A_YEAR = ["", EPOCH_SENTINEL, "2026.5", "+2026", " 2026", "9999999999999", TOO_MANY_DIGITS, "٢٠٢٦"]
 
 # Entries after the epoch, and the rows they show, for the 2026 reference observations.
+# observe and chart make new observations, so they confirm the constant.
 REFERENCE_OBSERVATIONS: dict[str, tuple[list[str], list[str]]] = {
-    "observe": (["1", CAFE_UNDER_STARS, "c"], ["Epoch 2026    Cycle 1    Phase 24"]),
+    "observe": (["1", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c"], ["Epoch 2026    Cycle 1    Phase 24"]),
     "interpret": (["3", CAFE_UNDER_STARS, "9"], ['Epoch 2026    Cycle 3    Phase 9    "t"']),
     "chart": (
-        [CAFE_UNDER_STARS, "cat"],
+        [CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat"],
         ["Epoch 2026    Orbital model 02", "January     24", "February     9", "March        9"],
     ),
     "read": ([CAFE_UNDER_STARS, "24,9,9"], ['Epoch 2026    "cat"']),
@@ -126,9 +127,12 @@ def _boundary_entries(command: str, epoch: int) -> tuple[list[str], str]:
     """Entries after the epoch that complete an observation, and the start of its first result row."""
     day = AVAILABLE_JANUARY_DAY[epoch]
     return {
-        "observe": (["1", CAFE_UNDER_STARS, "c"], f"Epoch {epoch:04d}    Cycle 1    Phase "),
+        "observe": (["1", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c"], f"Epoch {epoch:04d}    Cycle 1    Phase "),
         "interpret": (["1", CAFE_UNDER_STARS, day], f'Epoch {epoch:04d}    Cycle 1    Phase {day}    "'),
-        "chart": ([CAFE_UNDER_STARS, "cat"], f"Epoch {epoch:04d}    Orbital model 02\nJanuary     "),
+        "chart": (
+            [CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat"],
+            f"Epoch {epoch:04d}    Orbital model 02\nJanuary     ",
+        ),
         "read": ([CAFE_UNDER_STARS, day], f'Epoch {epoch:04d}    "'),
     }[command]
 
@@ -186,19 +190,20 @@ class TestEpoch:
         assert epoch_calculations == [epoch]
 
     @pytest.mark.parametrize(
-        ("command", "entry", "prompt"),
+        ("command", "entry", "constants", "prompt"),
         [
-            ("chart", "1", "Constellation for epoch 0001: "),
-            ("chart", "9999", "Constellation for epoch 9999: "),
-            ("read", "1", "Phases for epoch 0001: "),
-            ("read", "9999", "Phases for epoch 9999: "),
+            ("chart", "1", 2, "Constellation for epoch 0001: "),
+            ("chart", "9999", 2, "Constellation for epoch 9999: "),
+            ("read", "1", 1, "Phases for epoch 0001: "),
+            ("read", "9999", 1, "Phases for epoch 9999: "),
         ],
     )
     @pytest.mark.usefixtures("epoch_calculations")
-    def test_chart_and_read_prompts_show_the_epoch_in_four_digits(self, capsys, command, entry, prompt):
-        session = _session(capsys, command, keystrokes("02", entry, CAFE_UNDER_STARS, ""))
+    def test_chart_and_read_prompts_show_the_epoch_in_four_digits(self, capsys, command, entry, constants, prompt):
+        session = _session(capsys, command, keystrokes("02", entry, *[CAFE_UNDER_STARS] * constants, ""))
 
-        assert session.screen == f"Orbital model: 02\nEpoch: {entry}\nGravitational constant: \n{prompt}\n"
+        constant_prompts = "Gravitational constant: \n" + "Confirm gravitational constant: \n" * (constants - 1)
+        assert session.screen == f"Orbital model: 02\nEpoch: {entry}\n{constant_prompts}{prompt}\n"
 
     @pytest.mark.parametrize("command", COMMANDS)
     @pytest.mark.parametrize("entry", YEARS_OUTSIDE_THE_CALENDAR + NOT_A_YEAR)
