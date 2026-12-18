@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from parade.errors import ParadeError
+from parade.session import run_chart, run_interpret, run_observe, run_read
 from parade.terminal import ProtectedTerminal, TerminalBackend, system_terminal
 
 _LAUNCH_FAILED = 2
@@ -26,7 +27,6 @@ _UNKNOWN_COMMAND = "Unknown command or option. Run 'parade --help' to see the ob
 _UNEXPECTED_ARGUMENTS = (
     "Observation commands take no arguments. The observatory asks for each entry in a protected terminal session."
 )
-_SESSION_UNAVAILABLE = "Observation sessions are not available in this version of the observatory."
 _UNEXPECTED_FAILURE = "Unexpected failure. The observatory stopped."
 _CANCELLED = "Observation cancelled."
 
@@ -40,15 +40,11 @@ _PRIVACY = (
 )
 
 
-def _session_unavailable() -> None:
-    raise ParadeError(_SESSION_UNAVAILABLE)
-
-
 @dataclass(frozen=True)
 class _Command:
     summary: str
     entries: str
-    run: Callable[[], None] = _session_unavailable
+    run: Callable[[ProtectedTerminal], None]
 
 
 _COMMANDS = {
@@ -57,6 +53,7 @@ _COMMANDS = {
         entries="In a protected terminal session, enter the orbital model printed on the ephemeris, the epoch, "
         "the cycle, the gravitational constant and one celestial body: a lowercase letter from a to z, "
         "or a space for a void. The observatory shows the phase to circle in that cycle.",
+        run=run_observe,
     ),
     "interpret": _Command(
         summary="Find the celestial body at one phase in a chosen cycle.",
@@ -64,6 +61,7 @@ _COMMANDS = {
         "the cycle, the gravitational constant and one marked phase. The observatory shows the celestial "
         "body for that day, which may be a void. Use it to read March alone when the January and February "
         "marks are missing.",
+        run=run_interpret,
     ),
     "chart": _Command(
         summary="List one phase per cycle for each constellation in a series.",
@@ -71,6 +69,7 @@ _COMMANDS = {
         "epoch and the gravitational constant, then one constellation of one to twelve celestial bodies "
         'per epoch. Each body, including a void, takes one cycle starting in January: "cat" takes one '
         "phase each in January, February and March. An empty line ends the series.",
+        run=run_chart,
     ),
     "read": _Command(
         summary="Recover the constellation from each chart in a series.",
@@ -78,6 +77,7 @@ _COMMANDS = {
         "epoch and the gravitational constant, then the marked phases of one chart per epoch, starting in "
         "January and separated by commas, such as 24,9,9. Enter ? for an unreadable mark and - for a "
         "missing chart. An empty line shows the observation results.",
+        run=run_read,
     ),
 }
 
@@ -89,7 +89,7 @@ def main(argv: Sequence[str] | None = None, *, terminal: Callable[[], TerminalBa
         return _launch(arguments, terminal)
     except ParadeError as error:
         return _report(str(error) or _UNEXPECTED_FAILURE, _OBSERVATION_FAILED)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         return _report(_CANCELLED, _OBSERVATION_CANCELLED)
     except Exception:
         return _report(_UNEXPECTED_FAILURE, _OBSERVATION_FAILED)
@@ -102,8 +102,8 @@ def _launch(arguments: list[str], terminal: Callable[[], TerminalBackend]) -> in
         case ["-h" | "--help"]:
             return _show(_overview())
         case [name] if name in _COMMANDS:
-            with ProtectedTerminal(terminal()):
-                _COMMANDS[name].run()
+            with ProtectedTerminal(terminal()) as protected:
+                _COMMANDS[name].run(protected)
             return 0
         case [name, "-h" | "--help"] if name in _COMMANDS:
             return _show(_command_help(name, _COMMANDS[name]))

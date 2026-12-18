@@ -1,0 +1,187 @@
+"""Parade of Planets — observation sessions at the protected terminal.
+
+Each command asks for its entries in a ``ProtectedTerminal``. The orbital
+model, epoch, cycle and marked phases are typed visibly on the alternate
+screen. The gravitational constant, a celestial body and a constellation
+are typed hidden and never shown. A correctable entry is asked for again
+with a message that names the field or cycle but never quotes the entry.
+Results appear only on the alternate screen, until the observer presses
+Enter.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Sequence
+
+from parade.catalog import CONSTELLATION_CATALOG, validate_celestial_body
+from parade.constant import normalize_gravitational_constant_text
+from parade.errors import ParadeError
+from parade.model02 import MAX_CYCLE, parse_orbital_model, validate_cycle, validate_epoch, validate_phase
+from parade.observatory import chart_constellation, interpret_phase, observe_phase, read_constellation_chart
+from parade.terminal import ProtectedTerminal
+
+_MONTHS = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+_WHOLE_NUMBER = re.compile(r"[0-9]{1,9}")
+
+_ENTER_ONE_BODY = "Enter one celestial body: a lowercase letter from a to z, or a space for a void."
+_ENTER_CONSTELLATION = "Enter one to twelve celestial bodies: lowercase letters from a to z, or spaces for voids."
+_ENTER_PHASES = "Enter one to twelve marked days separated by commas, such as 24,9,9."
+
+
+def run_observe(terminal: ProtectedTerminal) -> None:
+    """Show the phase of one celestial body in a chosen cycle, without showing the body."""
+    model = prompt_orbital_model(terminal)
+    epoch = prompt_epoch(terminal)
+    cycle = prompt_cycle(terminal)
+    constant = prompt_gravitational_constant(terminal)
+    body = prompt_celestial_body(terminal)
+    phase = observe_phase(body, epoch, cycle, constant, orbital_model=model)
+    show_observation_results(terminal, [f"Epoch {epoch:04d}    Cycle {cycle}    Phase {phase}"])
+
+
+def run_interpret(terminal: ProtectedTerminal) -> None:
+    """Show the celestial body, possibly a void, at one marked phase in a chosen cycle."""
+    model = prompt_orbital_model(terminal)
+    epoch = prompt_epoch(terminal)
+    cycle = prompt_cycle(terminal)
+    constant = prompt_gravitational_constant(terminal)
+    phase = prompt_phase(terminal, epoch, cycle, model)
+    body = interpret_phase(phase, epoch, cycle, constant, orbital_model=model)
+    show_observation_results(terminal, [f'Epoch {epoch:04d}    Cycle {cycle}    Phase {phase}    "{body}"'])
+
+
+def run_chart(terminal: ProtectedTerminal) -> None:
+    """List the phase to mark in each cycle for a constellation, without showing the constellation."""
+    model = prompt_orbital_model(terminal)
+    epoch = prompt_epoch(terminal)
+    constant = prompt_gravitational_constant(terminal)
+    constellation = prompt_constellation(terminal, epoch)
+    if constellation is None:
+        return
+    chart = chart_constellation(constellation, epoch, constant, orbital_model=model)
+    rows = [f"{_MONTHS[cycle - 1]:<12}{phase:>2}" for cycle, phase in chart]
+    show_observation_results(terminal, [f"Epoch {epoch:04d}    Orbital model {model}", *rows])
+
+
+def run_read(terminal: ProtectedTerminal) -> None:
+    """Show the constellation that a chart's marked phases represent."""
+    model = prompt_orbital_model(terminal)
+    epoch = prompt_epoch(terminal)
+    constant = prompt_gravitational_constant(terminal)
+    phases = prompt_phases(terminal, epoch, model)
+    if phases is None:
+        return
+    constellation = read_constellation_chart(phases, epoch, constant, orbital_model=model)
+    show_observation_results(terminal, [f'Epoch {epoch:04d}    "{constellation}"'])
+
+
+def prompt_orbital_model(terminal: ProtectedTerminal) -> str:
+    """Ask for the orbital model printed on the ephemeris until it is one this observatory supports."""
+    return _ask(terminal, "Orbital model: ", parse_orbital_model)
+
+
+def prompt_epoch(terminal: ProtectedTerminal) -> int:
+    """Ask for a Gregorian year from 0001 through 9999."""
+    return _ask(terminal, "Epoch: ", lambda entry: validate_epoch(_whole_number(entry)))
+
+
+def prompt_cycle(terminal: ProtectedTerminal) -> int:
+    """Ask for a month from 1 through 12."""
+    return _ask(terminal, "Cycle: ", lambda entry: validate_cycle(_whole_number(entry)))
+
+
+def prompt_gravitational_constant(terminal: ProtectedTerminal) -> str:
+    """Ask once for the hidden gravitational constant and stop at a character this release cannot read."""
+    constant = terminal.read_hidden_line("Gravitational constant: ")
+    normalize_gravitational_constant_text(constant)
+    return constant
+
+
+def prompt_celestial_body(terminal: ProtectedTerminal) -> str:
+    """Ask for one hidden celestial body: a lowercase letter or a void."""
+    return _ask(terminal, "Celestial body: ", _celestial_body, hidden=True)
+
+
+def prompt_phase(terminal: ProtectedTerminal, epoch: int, cycle: int, model: str) -> int:
+    """Ask for one marked day until it is an available phase of the cycle."""
+    return _ask(
+        terminal, "Phase: ", lambda entry: validate_phase(_whole_number(entry), epoch, cycle, orbital_model=model)
+    )
+
+
+def prompt_constellation(terminal: ProtectedTerminal, epoch: int) -> str | None:
+    """Ask for a hidden constellation to chart at the epoch. An empty line ends input and gives None."""
+    return _ask(terminal, f"Constellation for epoch {epoch:04d}: ", _constellation, hidden=True)
+
+
+def prompt_phases(terminal: ProtectedTerminal, epoch: int, model: str) -> list[int] | None:
+    """Ask for the marked days of one chart, starting in January. An empty line ends input and gives None."""
+    return _ask(terminal, f"Phases for epoch {epoch:04d}: ", lambda entry: _phases(entry, epoch, model))
+
+
+def show_observation_results(terminal: ProtectedTerminal, rows: Sequence[str]) -> None:
+    """Show the results on a cleared alternate screen until the observer presses Enter."""
+    terminal.clear_screen()
+    terminal.write_line("Observation results")
+    terminal.write_line()
+    for row in rows:
+        terminal.write_line(row)
+    terminal.write_line()
+    terminal.wait_for_enter("Press Enter to exit")
+
+
+def _ask[T](terminal: ProtectedTerminal, prompt: str, parse: Callable[[str], T], *, hidden: bool = False) -> T:
+    """Ask until ``parse`` accepts the entry. Each rejection shows its own safe message, never the entry."""
+    read = terminal.read_hidden_line if hidden else terminal.read_visible_line
+    while True:
+        try:
+            return parse(read(prompt))
+        except ParadeError as rejection:
+            terminal.write_line(str(rejection))
+
+
+def _whole_number(entry: str) -> int:
+    """The number written in ASCII digits, or 0, which no epoch, cycle or phase uses."""
+    return int(entry) if _WHOLE_NUMBER.fullmatch(entry) else 0
+
+
+def _celestial_body(entry: str) -> str:
+    try:
+        validate_celestial_body(entry)
+    except ValueError:
+        raise ParadeError(_ENTER_ONE_BODY) from None
+    return entry
+
+
+def _constellation(entry: str) -> str | None:
+    if not entry:
+        return None
+    if len(entry) > MAX_CYCLE or any(body not in CONSTELLATION_CATALOG for body in entry):
+        raise ParadeError(_ENTER_CONSTELLATION)
+    return entry
+
+
+def _phases(entry: str, epoch: int, model: str) -> list[int] | None:
+    if not entry:
+        return None
+    fields = entry.split(",")
+    if len(fields) > MAX_CYCLE:
+        raise ParadeError(_ENTER_PHASES)
+    return [
+        validate_phase(_whole_number(field), epoch, cycle, orbital_model=model)
+        for cycle, field in enumerate(fields, start=1)
+    ]

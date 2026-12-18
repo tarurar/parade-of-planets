@@ -9,7 +9,14 @@ import sysconfig
 import pytest
 
 from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal, run_in_terminal
-from tests.test_cli import ALTERNATE_SCREEN_REQUIRED, COMMANDS, ENTRY_POINTS, HELP_INVOCATIONS, SESSION_UNAVAILABLE
+from tests.test_cli import (
+    ALTERNATE_SCREEN_REQUIRED,
+    COMMANDS,
+    ENTRY_POINTS,
+    FIRST_PROMPT,
+    HELP_INVOCATIONS,
+    OBSERVATION_CANCELLED,
+)
 
 SHELL = "observer@fictional-observatory:~$ "
 SENTINEL = "fictional-sentinel-phrase-42"
@@ -18,6 +25,14 @@ UNCONFIRMED_MODES = ["ignored", "unrecognized", "silent"]
 
 def _parade(*arguments: str) -> list[str]:
     return [sys.executable, "-m", "parade", *arguments]
+
+
+def cancel_at_first_prompt(argv: list[str], terminal: VirtualTerminal, **options: object) -> int:
+    """Run an observation command until it asks for the orbital model, then press Ctrl-C."""
+    with TerminalSession(argv, terminal, **options) as session:
+        session.wait_for(lambda shown: shown.alternate_screen.endswith(FIRST_PROMPT))
+        session.type("\x03")
+        return session.wait()
 
 
 def _installed_parade_print() -> str:
@@ -29,16 +44,16 @@ def _installed_parade_print() -> str:
 
 class TestConfirmedAlternateScreen:
     @pytest.mark.parametrize("command", COMMANDS)
-    def test_session_starts_after_confirmation_and_restores_the_screen(self, tmp_path, command):
+    def test_session_prompts_after_confirmation_and_restores_the_screen(self, tmp_path, command):
         terminal = VirtualTerminal("supported", normal_screen=SHELL)
 
-        status = run_in_terminal(_parade(command), terminal, cwd=tmp_path)
+        status = cancel_at_first_prompt(_parade(command), terminal, cwd=tmp_path)
 
         assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
         assert not terminal.on_alternate_screen
-        assert terminal.alternate_screen == ""
-        assert terminal.normal_screen == SHELL + SESSION_UNAVAILABLE
-        assert status != 0
+        assert terminal.alternate_screen == FIRST_PROMPT
+        assert terminal.normal_screen == SHELL + OBSERVATION_CANCELLED
+        assert status == 130
 
 
 class TestRefusedAlternateScreen:
@@ -117,10 +132,21 @@ class TestExemptions:
 
 
 class TestEntryPointsAgree:
-    @pytest.mark.parametrize("mode", ["supported", "ignored"])
-    def test_installed_command_and_module_check_the_screen_alike(self, tmp_path, mode):
-        installed = VirtualTerminal(mode, normal_screen=SHELL)
-        module = VirtualTerminal(mode, normal_screen=SHELL)
+    def test_installed_command_and_module_prompt_alike(self, tmp_path):
+        installed = VirtualTerminal("supported", normal_screen=SHELL)
+        module = VirtualTerminal("supported", normal_screen=SHELL)
+
+        installed_status = cancel_at_first_prompt([*ENTRY_POINTS["installed"](), "observe"], installed, cwd=tmp_path)
+        module_status = cancel_at_first_prompt([*ENTRY_POINTS["module"](), "observe"], module, cwd=tmp_path)
+
+        assert installed_status == module_status
+        assert installed.alternate_screen_requests == module.alternate_screen_requests
+        assert installed.alternate_screen == module.alternate_screen
+        assert installed.normal_screen == module.normal_screen
+
+    def test_installed_command_and_module_refuse_alike(self, tmp_path):
+        installed = VirtualTerminal("ignored", normal_screen=SHELL)
+        module = VirtualTerminal("ignored", normal_screen=SHELL)
 
         installed_status = run_in_terminal([*ENTRY_POINTS["installed"](), "observe"], installed, cwd=tmp_path)
         module_status = run_in_terminal([*ENTRY_POINTS["module"](), "observe"], module, cwd=tmp_path)

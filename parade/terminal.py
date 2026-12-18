@@ -7,7 +7,10 @@ alternate screen is active, and the observatory stops when it cannot tell.
 
 The alternate screen does not stop the terminal from echoing what the
 observer types, so hidden input is a separate protection. Each backend
-turns echo off and reads the input settings back to confirm it.
+turns echo off and reads the input settings back to confirm it. With
+line buffering off as well, the observatory receives each key as it is
+typed and decides itself what, if anything, appears on the alternate
+screen.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import re
 import select
 import sys
 import time
+import unicodedata
 from ctypes import wintypes
 from types import TracebackType
 from typing import Any, Protocol, Self, cast
@@ -37,10 +41,57 @@ _ALTERNATE_SCREEN_REPORT = re.compile(rb"\x1b\[\?1049;(\d+)\$y")
 _ALTERNATE_SCREEN_ACTIVE = frozenset({1, 3})  # DECRPM: set, permanently set
 _REPLY_TIMEOUT = 1.0  # seconds; leaves room for a remote session's round trip
 _READ_SIZE = 256
+_KEY_TIMEOUT = 0.1  # seconds; the bytes of a single key arrive together
+_CLEAR_SCREEN = b"\x1b[2J\x1b[H"
+_CONVENTIONAL_SIZE = (80, 24)
+
+ENTER = "ENTER"
+BACKSPACE = "BACKSPACE"
+UP = "UP"
+DOWN = "DOWN"
+PAGE_UP = "PAGE_UP"
+PAGE_DOWN = "PAGE_DOWN"
+HOME = "HOME"
+END = "END"
+CTRL_C = "CTRL_C"
+EOF = "EOF"
+ESCAPE = "ESCAPE"
+UNKNOWN = "UNKNOWN"
+
+_CONTROL_KEYS = {
+    "\r": ENTER,
+    "\n": ENTER,
+    "\x7f": BACKSPACE,
+    "\x08": BACKSPACE,
+    "\x03": CTRL_C,
+    "\x04": EOF,
+    "\x1a": EOF,
+    "\x1b": ESCAPE,
+}
+_ESCAPE_SEQUENCES = {
+    b"[A": UP,
+    b"[B": DOWN,
+    b"[H": HOME,
+    b"[F": END,
+    b"[1~": HOME,
+    b"[7~": HOME,
+    b"[4~": END,
+    b"[8~": END,
+    b"[5~": PAGE_UP,
+    b"[6~": PAGE_DOWN,
+    b"OA": UP,
+    b"OB": DOWN,
+    b"OH": HOME,
+    b"OF": END,
+}
+_UTF8_CONTINUATIONS = ((0xC2, 0xDF, 1), (0xE0, 0xEF, 2), (0xF0, 0xF4, 3))
+_HIGH_SURROGATES = ("\ud800", "\udbff")
+_LOW_SURROGATES = ("\udc00", "\udfff")
 
 _STD_INPUT_HANDLE = -10
 _STD_OUTPUT_HANDLE = -11
 _ENABLE_ECHO_INPUT = 0x0004
+_ENABLE_LINE_INPUT = 0x0002
 _GENERIC_READ_WRITE = 0x80000000 | 0x40000000
 _FILE_SHARE_READ_WRITE = 0x1 | 0x2
 _CONSOLE_TEXTMODE_BUFFER = 1
@@ -68,6 +119,22 @@ class TerminalBackend(Protocol):
         """Restore the input settings in place before hidden input, if it changed them."""
         ...
 
+    def read_key(self) -> str:
+        """Wait for the next key: one character, or a key name such as ``ENTER``, ``BACKSPACE`` or ``EOF``."""
+        ...
+
+    def write(self, text: str) -> None:
+        """Show text on the alternate screen."""
+        ...
+
+    def clear_screen(self) -> None:
+        """Erase the alternate screen and move the cursor to its top left corner."""
+        ...
+
+    def terminal_size(self) -> tuple[int, int]:
+        """The visible screen as ``(columns, rows)``."""
+        ...
+
 
 class ProtectedTerminal:
     """Holds an observation on a confirmed alternate screen with confirmed hidden input.
@@ -75,10 +142,16 @@ class ProtectedTerminal:
     The two protections are confirmed separately, alternate screen first.
     Leaving restores the input settings and the previous screen, even when
     either protection was refused.
+
+    Entries and results pass only through a confirmed session: nothing is
+    read or shown before both protections hold or after leaving. A hidden
+    entry shows nothing of what is typed. A visible entry shows the typed
+    characters, never a control or navigation key.
     """
 
     def __init__(self, backend: TerminalBackend) -> None:
         self._backend = backend
+        self._active = False
 
     def __enter__(self) -> Self:
         try:
@@ -86,6 +159,7 @@ class ProtectedTerminal:
         except BaseException:
             self._release()
             raise
+        self._active = True
         return self
 
     def __exit__(
@@ -94,7 +168,71 @@ class ProtectedTerminal:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        self._active = False
         self._release()
+
+    def write(self, text: str) -> None:
+        """Show text on the alternate screen."""
+        self._require_active()
+        self._backend.write(text)
+
+    def write_line(self, text: str = "") -> None:
+        """Show text on the alternate screen and end the line."""
+        self.write(f"{text}\n")
+
+    def clear_screen(self) -> None:
+        """Erase the alternate screen."""
+        self._require_active()
+        self._backend.clear_screen()
+
+    def terminal_size(self) -> tuple[int, int]:
+        """The visible screen as ``(columns, rows)``."""
+        return self._backend.terminal_size()
+
+    def read_hidden_line(self, prompt: str) -> str:
+        """Read an entry that never appears on screen. Every space counts, leading and trailing ones too."""
+        self.write(prompt)
+        return self._read_line(echo=False)
+
+    def read_visible_line(self, prompt: str) -> str:
+        """Read an entry, showing its characters on the alternate screen as they are typed."""
+        self.write(prompt)
+        return self._read_line(echo=True)
+
+    def wait_for_enter(self, prompt: str = "Press Enter to exit") -> None:
+        """Keep the alternate screen as it is until the observer presses Enter."""
+        self.write(prompt)
+        while self._read_key() != ENTER:
+            pass
+
+    def _read_line(self, *, echo: bool) -> str:
+        characters: list[str] = []
+        while (key := self._read_key()) != ENTER:
+            if key == BACKSPACE and characters:
+                characters.pop()
+                shown = "\b \b"
+            elif _is_character(key):
+                characters.append(key)
+                shown = key
+            else:
+                continue
+            if echo:
+                self.write(shown)
+        self.write("\n")
+        return "".join(characters)
+
+    def _read_key(self) -> str:
+        self._require_active()
+        key = self._backend.read_key()
+        if key == CTRL_C:
+            raise KeyboardInterrupt
+        if key == EOF:
+            raise EOFError
+        return key
+
+    def _require_active(self) -> None:
+        if not self._active:
+            raise RuntimeError("The protected terminal session is not active.")
 
     def _protect(self) -> None:
         if not self._backend.enter_alternate_screen():
@@ -109,6 +247,11 @@ class ProtectedTerminal:
             self._backend.leave_alternate_screen()
 
 
+def _is_character(key: str) -> bool:
+    """A single typed character, as opposed to a key name or a control character."""
+    return len(key) == 1 and unicodedata.category(key) != "Cc"
+
+
 class PosixTerminalBackend:
     """A Linux or macOS terminal on the standard input and output descriptors.
 
@@ -118,6 +261,7 @@ class PosixTerminalBackend:
 
     Hidden input counts only when the input settings, read back after turning
     echo off, show neither echo nor newline echo. Redirected input never counts.
+    Hidden input also turns line buffering off, so keys arrive one at a time.
     """
 
     def __init__(self, input_fd: int = 0, output_fd: int = 1, *, reply_timeout: float = _REPLY_TIMEOUT) -> None:
@@ -126,6 +270,7 @@ class PosixTerminalBackend:
         self._reply_timeout = reply_timeout
         self._switched = False
         self._original_input: list[Any] | None = None
+        self._unread: bytes | None = None
 
     def enter_alternate_screen(self) -> bool:
         if not (os.isatty(self._input_fd) and os.isatty(self._output_fd)):
@@ -156,6 +301,70 @@ class PosixTerminalBackend:
         if self._original_input is not None:
             original, self._original_input = self._original_input, None
             termios.tcsetattr(self._input_fd, termios.TCSANOW, original)
+
+    def read_key(self) -> str:
+        byte = self._read_byte()
+        if not byte:
+            return EOF
+        if byte == b"\x1b":
+            return self._escape_key()
+        if byte[0] >= 0x80:
+            return self._utf8_character(byte)
+        character = byte.decode("ascii")
+        return _CONTROL_KEYS.get(character, character)
+
+    def write(self, text: str) -> None:
+        _write_all(self._output_fd, text.encode("utf-8", "replace"))
+
+    def clear_screen(self) -> None:
+        _write_all(self._output_fd, _CLEAR_SCREEN)
+
+    def terminal_size(self) -> tuple[int, int]:
+        try:
+            size = os.get_terminal_size(self._output_fd)
+        except OSError:
+            return _CONVENTIONAL_SIZE
+        return size.columns, size.lines
+
+    def _escape_key(self) -> str:
+        """Read a whole CSI or SS3 sequence, so no part of an unfamiliar key becomes text."""
+        introducer = self._read_byte(_KEY_TIMEOUT)
+        if introducer not in (b"[", b"O"):
+            self._keep(introducer)
+            return ESCAPE
+        sequence = introducer
+        while (byte := self._read_byte(_KEY_TIMEOUT)) and 0x20 <= byte[0] <= 0x7E:
+            sequence += byte
+            if byte[0] >= 0x40:
+                return _ESCAPE_SEQUENCES.get(sequence, UNKNOWN)
+        self._keep(byte)
+        return UNKNOWN
+
+    def _utf8_character(self, lead: bytes) -> str:
+        encoded = lead
+        for _ in range(_utf8_continuations(lead[0])):
+            byte = self._read_byte(_KEY_TIMEOUT)
+            if not byte or not 0x80 <= byte[0] <= 0xBF:
+                self._keep(byte)
+                return UNKNOWN
+            encoded += byte
+        try:
+            return encoded.decode("utf-8")
+        except UnicodeDecodeError:
+            return UNKNOWN
+
+    def _read_byte(self, timeout: float | None = None) -> bytes | None:
+        """The next byte, ``b""`` at the end of input, or None if nothing arrives within ``timeout``."""
+        if self._unread is not None:
+            byte, self._unread = self._unread, None
+            return byte
+        if timeout is not None and not select.select([self._input_fd], [], [], timeout)[0]:
+            return None
+        return os.read(self._input_fd, 1)
+
+    def _keep(self, byte: bytes | None) -> None:
+        """Hold back a byte that belongs to the next key."""
+        self._unread = byte
 
     def _hide_input(self, settings: list[Any]) -> bool:
         try:
@@ -196,9 +405,12 @@ def _reply_settings(settings: list[Any]) -> list[Any]:
 
 
 def _hidden_settings(settings: list[Any]) -> list[Any]:
-    """Keep typing, newlines included, off the screen. Line editing and Ctrl-C keep working."""
+    """Keep typing, newlines included, off the screen and pass on each key as it is typed. Ctrl-C keeps working."""
     iflag, oflag, cflag, lflag, ispeed, ospeed, cc = settings
-    return [iflag, oflag, cflag, lflag & ~_echo_flags(), ispeed, ospeed, cc]
+    cc = list(cc)
+    cc[termios.VMIN] = 1
+    cc[termios.VTIME] = 0
+    return [iflag, oflag, cflag, lflag & ~(_echo_flags() | termios.ICANON), ispeed, ospeed, cc]
 
 
 def _echo_off(settings: list[Any]) -> bool:
@@ -208,6 +420,11 @@ def _echo_off(settings: list[Any]) -> bool:
 
 def _echo_flags() -> int:
     return int(termios.ECHO | termios.ECHONL)
+
+
+def _utf8_continuations(lead: int) -> int:
+    """How many continuation bytes follow a UTF-8 lead byte; none for a byte that cannot lead."""
+    return next((count for first, last, count in _UTF8_CONTINUATIONS if first <= lead <= last), 0)
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -268,6 +485,24 @@ class Kernel32(Protocol):
 
     def SetConsoleMode(self, handle: Handle, mode: int, /) -> int: ...
 
+    def ReadConsoleW(
+        self,
+        handle: Handle,
+        buffer: ctypes.Array[ctypes.c_wchar],
+        count: int,
+        read: ctypes._Pointer[wintypes.DWORD],
+        control: None,
+        /,
+    ) -> int: ...
+
+    def WriteConsoleW(
+        self, handle: Handle, text: str, count: int, written: ctypes._Pointer[wintypes.DWORD], reserved: None, /
+    ) -> int: ...
+
+    def FillConsoleOutputCharacterW(
+        self, handle: Handle, character: str, length: int, origin: Coord, written: ctypes._Pointer[wintypes.DWORD], /
+    ) -> int: ...
+
 
 class WindowsTerminalBackend:
     """A Windows console, whose alternate screen is a second console screen buffer.
@@ -278,6 +513,12 @@ class WindowsTerminalBackend:
 
     Hidden input counts only when the console input mode, read back after
     turning echo off, shows no echo. Redirected input has no console mode.
+    Hidden input also turns line input off, so keys arrive one at a time.
+
+    Text goes to the alternate buffer itself, never to standard output,
+    which still names the original buffer. Without virtual terminal input
+    the console delivers characters and Enter, Backspace and Ctrl-Z, but
+    not the navigation keys.
     """
 
     def __init__(self, kernel32: Kernel32) -> None:
@@ -286,6 +527,7 @@ class WindowsTerminalBackend:
         self._alternate: Handle = None
         self._input: Handle = None
         self._original_input_mode: int | None = None
+        self._unread: str | None = None
 
     def enter_alternate_screen(self) -> bool:
         original = self._kernel32.GetStdHandle(_STD_OUTPUT_HANDLE)
@@ -311,7 +553,7 @@ class WindowsTerminalBackend:
         self._original_input_mode = self._input_mode()
         if self._original_input_mode is None:
             return False
-        hidden_mode = self._original_input_mode & ~_ENABLE_ECHO_INPUT
+        hidden_mode = self._original_input_mode & ~(_ENABLE_ECHO_INPUT | _ENABLE_LINE_INPUT)
         hidden = bool(self._kernel32.SetConsoleMode(self._input, hidden_mode)) and self._echo_off()
         if not hidden:
             self.restore_input()
@@ -321,6 +563,69 @@ class WindowsTerminalBackend:
         if self._original_input_mode is not None:
             self._kernel32.SetConsoleMode(self._input, self._original_input_mode)
             self._original_input_mode = None
+
+    def read_key(self) -> str:
+        unit = self._read_unit()
+        if unit is None:
+            return EOF
+        if _HIGH_SURROGATES[0] <= unit <= _HIGH_SURROGATES[1]:
+            unit = self._join_surrogates(unit)
+        return _CONTROL_KEYS.get(unit, unit)
+
+    def write(self, text: str) -> None:
+        alternate = self._require_alternate()
+        encoded = text.encode("utf-16-le", "surrogatepass")
+        while encoded:
+            written = wintypes.DWORD()
+            chunk = encoded.decode("utf-16-le", "surrogatepass")
+            shown = self._kernel32.WriteConsoleW(alternate, chunk, len(encoded) // 2, ctypes.pointer(written), None)
+            if not (shown and written.value):
+                raise OSError("The console refused to show the observation.")
+            encoded = encoded[2 * written.value :]
+
+    def clear_screen(self) -> None:
+        alternate = self._require_alternate()
+        info = self._screen_buffer_info(alternate)
+        if info is None or not self._erase(alternate, info.dwSize.X * info.dwSize.Y):
+            raise OSError("The console refused to clear the alternate screen.")
+
+    def terminal_size(self) -> tuple[int, int]:
+        info = self._screen_buffer_info(self._alternate)
+        if info is None:
+            return _CONVENTIONAL_SIZE
+        window = info.srWindow
+        return window.Right - window.Left + 1, window.Bottom - window.Top + 1
+
+    def _erase(self, handle: Handle, cells: int) -> bool:
+        written = wintypes.DWORD()
+        home = Coord(0, 0)
+        return bool(
+            self._kernel32.FillConsoleOutputCharacterW(handle, " ", cells, home, ctypes.pointer(written))
+            and self._kernel32.SetConsoleCursorPosition(handle, home)
+        )
+
+    def _require_alternate(self) -> Handle:
+        if self._alternate is None:
+            raise RuntimeError("The alternate screen buffer is not active.")
+        return self._alternate
+
+    def _read_unit(self) -> str | None:
+        """The next UTF-16 code unit typed at the console, or None at the end of input."""
+        if self._unread is not None:
+            unit, self._unread = self._unread, None
+            return unit
+        buffer = ctypes.create_unicode_buffer(1)
+        count = wintypes.DWORD()
+        if not self._kernel32.ReadConsoleW(self._input, buffer, 1, ctypes.pointer(count), None) or not count.value:
+            return None
+        return buffer[0]
+
+    def _join_surrogates(self, high: str) -> str:
+        low = self._read_unit()
+        if low is not None and _LOW_SURROGATES[0] <= low <= _LOW_SURROGATES[1]:
+            return (high + low).encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+        self._unread = low
+        return high
 
     def _echo_off(self) -> bool:
         mode = self._input_mode()
@@ -352,10 +657,16 @@ class WindowsTerminalBackend:
             self._kernel32.CloseHandle(shown)
 
     def _cursor(self, handle: Handle) -> tuple[int, int] | None:
+        info = self._screen_buffer_info(handle)
+        if info is None:
+            return None
+        return info.dwCursorPosition.X, info.dwCursorPosition.Y
+
+    def _screen_buffer_info(self, handle: Handle) -> ConsoleScreenBufferInfo | None:
         info = ConsoleScreenBufferInfo()
         if not self._kernel32.GetConsoleScreenBufferInfo(handle, ctypes.pointer(info)):
             return None
-        return info.dwCursorPosition.X, info.dwCursorPosition.Y
+        return info
 
 
 def system_terminal() -> TerminalBackend:
@@ -383,6 +694,9 @@ if sys.platform == "win32":  # pragma: no cover - needs a Windows console
             "CloseHandle": (bool_, [handle]),
             "GetConsoleMode": (bool_, [handle, ctypes.POINTER(dword)]),
             "SetConsoleMode": (bool_, [handle, dword]),
+            "ReadConsoleW": (bool_, [handle, wintypes.LPWSTR, dword, ctypes.POINTER(dword), wintypes.LPVOID]),
+            "WriteConsoleW": (bool_, [handle, wintypes.LPCWSTR, dword, ctypes.POINTER(dword), wintypes.LPVOID]),
+            "FillConsoleOutputCharacterW": (bool_, [handle, wintypes.WCHAR, dword, coord, ctypes.POINTER(dword)]),
         }
         for name, (restype, argtypes) in signatures.items():
             function = getattr(kernel32, name)

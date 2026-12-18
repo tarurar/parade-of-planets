@@ -9,7 +9,7 @@ import pytest
 from parade.errors import AlternateScreenRequiredError, HiddenInputRequiredError
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal, WindowsTerminalBackend, system_terminal
 from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FakeKernel32
-from tests.fake_terminal import FakeTerminalBackend
+from tests.fake_terminal import FakeTerminalBackend, keystrokes
 
 ALTERNATE_SCREEN_REQUIRED = "Alternate screen required. Run this command in a terminal that supports it."
 HIDDEN_INPUT_REQUIRED = "Hidden input required. Run this command in a terminal that can hide input."
@@ -109,6 +109,206 @@ class TestProtectedTerminal:
         assert not backend.on_alternate_screen
 
 
+def _read_hidden(keys: list[str], prompt: str = "Gravitational constant: ") -> tuple[str, FakeTerminalBackend]:
+    backend = FakeTerminalBackend(keys=keys)
+    with ProtectedTerminal(backend) as terminal:
+        entry = terminal.read_hidden_line(prompt)
+    return entry, backend
+
+
+def _read_visible(keys: list[str], prompt: str = "Epoch: ") -> tuple[str, FakeTerminalBackend]:
+    backend = FakeTerminalBackend(keys=keys)
+    with ProtectedTerminal(backend) as terminal:
+        entry = terminal.read_visible_line(prompt)
+    return entry, backend
+
+
+class TestHiddenEntry:
+    @pytest.mark.parametrize(
+        "typed", ["café under stars", "  café under stars  ", " ", "a  b", "cafe\u0301 under stars"]
+    )
+    def test_returns_every_character_typed_including_spaces(self, typed):
+        entry, _ = _read_hidden(keystrokes(typed))
+
+        assert entry == typed
+
+    def test_shows_only_the_prompt_and_a_new_line(self):
+        _, backend = _read_hidden(keystrokes("café under stars"))
+
+        assert backend.screen == "Gravitational constant: \n"
+        assert backend.normal_screen == ""
+
+    def test_backspace_removes_the_last_character_without_a_trace(self):
+        entry, backend = _read_hidden(["c", "a", "x", "BACKSPACE", "t", "ENTER"], prompt="Celestial body: ")
+
+        assert entry == "cat"
+        assert backend.screen == "Celestial body: \n"
+
+    def test_backspace_on_an_empty_entry_changes_nothing(self):
+        entry, _ = _read_hidden(["BACKSPACE", "c", "ENTER"])
+
+        assert entry == "c"
+
+    def test_navigation_and_control_keys_are_not_part_of_the_entry(self):
+        keys = ["c", "UP", "\t", "a", "UNKNOWN", "ESCAPE", "\x9b", "PAGE_DOWN", "t", "ENTER"]
+
+        entry, backend = _read_hidden(keys)
+
+        assert entry == "cat"
+        assert backend.screen == "Gravitational constant: \n"
+
+    def test_unassigned_characters_reach_the_constant_rules(self):
+        entry, _ = _read_hidden(keystrokes("star\u0378"))
+
+        assert entry == "star\u0378"
+
+    def test_ctrl_c_cancels_without_reading_further(self):
+        backend = FakeTerminalBackend(keys=["c", "a", "CTRL_C", "t", "ENTER"])
+
+        with pytest.raises(KeyboardInterrupt), ProtectedTerminal(backend) as terminal:
+            terminal.read_hidden_line("Gravitational constant: ")
+
+        assert list(backend.keys) == ["t", "ENTER"]
+        assert backend.screen == "Gravitational constant: "
+
+    def test_end_of_input_cancels_the_entry(self):
+        backend = FakeTerminalBackend(keys=["c", "a"])
+
+        with pytest.raises(EOFError), ProtectedTerminal(backend) as terminal:
+            terminal.read_hidden_line("Gravitational constant: ")
+
+        assert backend.screen == "Gravitational constant: "
+
+    def test_reads_only_under_both_protections(self):
+        _, backend = _read_hidden(keystrokes("café under stars"))
+
+        assert backend.unprotected_reads == 0
+
+
+class TestVisibleEntry:
+    def test_echoes_each_character_on_the_alternate_screen(self):
+        entry, backend = _read_visible(keystrokes("2026"))
+
+        assert entry == "2026"
+        assert backend.screen == "Epoch: 2026\n"
+        assert backend.normal_screen == ""
+
+    def test_backspace_erases_the_last_echoed_character(self):
+        entry, backend = _read_visible(["2", "0", "x", "BACKSPACE", "2", "6", "ENTER"])
+
+        assert entry == "2026"
+        assert backend.screen == "Epoch: 20x\b \b26\n"
+
+    def test_backspace_on_an_empty_entry_echoes_nothing(self):
+        entry, backend = _read_visible(["BACKSPACE", "2", "ENTER"])
+
+        assert entry == "2"
+        assert backend.screen == "Epoch: 2\n"
+
+    def test_never_echoes_navigation_or_control_keys(self):
+        entry, backend = _read_visible(["0", "UP", "\x1b", "\x9b", "\t", "2", "ENTER"], prompt="Orbital model: ")
+
+        assert entry == "02"
+        assert backend.screen == "Orbital model: 02\n"
+
+    @pytest.mark.parametrize(("key", "error"), [("CTRL_C", KeyboardInterrupt), ("EOF", EOFError)])
+    def test_cancelling_stops_the_entry(self, key, error):
+        backend = FakeTerminalBackend(keys=["2", key, "6", "ENTER"])
+
+        with pytest.raises(error), ProtectedTerminal(backend) as terminal:
+            terminal.read_visible_line("Epoch: ")
+
+        assert list(backend.keys) == ["6", "ENTER"]
+
+
+class TestResultDisplay:
+    def test_write_line_ends_the_line(self):
+        backend = FakeTerminalBackend()
+
+        with ProtectedTerminal(backend) as terminal:
+            terminal.write_line("Observation results")
+            terminal.write_line()
+
+        assert backend.screen == "Observation results\n\n"
+
+    def test_clearing_erases_the_alternate_screen(self):
+        backend = FakeTerminalBackend()
+
+        with ProtectedTerminal(backend) as terminal:
+            terminal.clear_screen()
+
+        assert backend.erasures == 1
+
+    def test_waits_for_a_separate_enter(self):
+        backend = FakeTerminalBackend(keys=["x", "UP", " ", "ENTER", "y"])
+
+        with ProtectedTerminal(backend) as terminal:
+            terminal.wait_for_enter()
+
+        assert backend.screen == "Press Enter to exit"
+        assert list(backend.keys) == ["y"]
+
+    def test_waits_with_the_given_prompt(self):
+        backend = FakeTerminalBackend(keys=["ENTER"])
+
+        with ProtectedTerminal(backend) as terminal:
+            terminal.wait_for_enter("Press Enter to continue")
+
+        assert backend.screen == "Press Enter to continue"
+
+    @pytest.mark.parametrize(("key", "error"), [("CTRL_C", KeyboardInterrupt), ("EOF", EOFError)])
+    def test_cancelling_stops_waiting(self, key, error):
+        backend = FakeTerminalBackend(keys=[key])
+
+        with pytest.raises(error), ProtectedTerminal(backend) as terminal:
+            terminal.wait_for_enter()
+
+
+class TestOutsideTheProtectedSession:
+    @pytest.mark.parametrize(
+        "use",
+        [
+            pytest.param(lambda terminal: terminal.write("Phase 24"), id="write"),
+            pytest.param(lambda terminal: terminal.write_line("Phase 24"), id="write_line"),
+            pytest.param(lambda terminal: terminal.clear_screen(), id="clear_screen"),
+            pytest.param(lambda terminal: terminal.read_hidden_line("Gravitational constant: "), id="read_hidden_line"),
+            pytest.param(lambda terminal: terminal.read_visible_line("Epoch: "), id="read_visible_line"),
+            pytest.param(lambda terminal: terminal.wait_for_enter(), id="wait_for_enter"),
+        ],
+    )
+    def test_nothing_is_shown_or_read_before_the_protections(self, use):
+        backend = FakeTerminalBackend(keys=keystrokes("café under stars"))
+
+        with pytest.raises(RuntimeError):
+            use(ProtectedTerminal(backend))
+
+        assert backend.requests == []
+        assert backend.screen + backend.normal_screen == ""
+        assert backend.erasures == 0
+        assert len(backend.keys) == len(keystrokes("café under stars"))
+
+    def test_nothing_is_shown_after_the_session_ends(self):
+        backend = FakeTerminalBackend()
+        with ProtectedTerminal(backend) as terminal:
+            pass
+
+        with pytest.raises(RuntimeError):
+            terminal.write("Phase 24")
+
+        assert backend.screen + backend.normal_screen == ""
+
+    def test_nothing_is_shown_when_a_protection_is_refused(self):
+        backend = FakeTerminalBackend(hides_input=False)
+        terminal = ProtectedTerminal(backend)
+
+        with pytest.raises(HiddenInputRequiredError), terminal:
+            pass
+        with pytest.raises(RuntimeError):
+            terminal.write("Phase 24")
+
+        assert backend.screen + backend.normal_screen == ""
+
+
 class TestWindowsConsole:
     def test_confirmed_switch_shows_the_alternate_buffer(self):
         console = FakeKernel32()
@@ -175,13 +375,13 @@ class TestWindowsConsole:
 
 
 class TestWindowsHiddenInput:
-    def test_confirmed_hidden_input_turns_only_echo_off(self):
+    def test_confirmed_hidden_input_turns_echo_and_line_input_off(self):
         console = FakeKernel32()
 
         confirmed = WindowsTerminalBackend(console).enable_hidden_input()
 
         assert confirmed
-        assert console.input_mode == 0x01F3
+        assert console.input_mode == 0x01F1
 
     def test_restoring_brings_back_the_original_input_mode(self):
         console = FakeKernel32()
@@ -219,6 +419,128 @@ class TestWindowsHiddenInput:
 
         assert not confirmed
         assert console.input_mode == DEFAULT_INPUT_MODE
+
+
+def _hidden_console(console: FakeKernel32) -> WindowsTerminalBackend:
+    backend = WindowsTerminalBackend(console)
+    assert backend.enter_alternate_screen()
+    assert backend.enable_hidden_input()
+    return backend
+
+
+class TestWindowsReadKey:
+    @pytest.mark.parametrize(
+        ("typed", "keys"),
+        [
+            pytest.param("cat", ["c", "a", "t"], id="ascii"),
+            pytest.param("café", ["c", "a", "f", "é"], id="accent"),
+            pytest.param("e\u0301", ["e", "\u0301"], id="combining-accent"),
+            pytest.param("🪐x", ["🪐", "x"], id="surrogate-pair"),
+            pytest.param(" a ", [" ", "a", " "], id="spaces"),
+            pytest.param("\r", ["ENTER"], id="enter"),
+            pytest.param("\x08", ["BACKSPACE"], id="backspace"),
+            pytest.param("\x7f", ["BACKSPACE"], id="delete"),
+            pytest.param("\x03", ["CTRL_C"], id="ctrl-c"),
+            pytest.param("\x1a", ["EOF"], id="ctrl-z"),
+            pytest.param("\x1b", ["ESCAPE"], id="escape"),
+            pytest.param("\ud83ex", ["\ud83e", "x"], id="lone-high-surrogate"),
+            pytest.param("\ud83e", ["\ud83e", "EOF"], id="high-surrogate-at-the-end"),
+        ],
+    )
+    def test_reads_one_character_or_key_at_a_time(self, typed, keys):
+        backend = _hidden_console(FakeKernel32(typed=typed))
+
+        read = [backend.read_key() for _ in keys]
+
+        assert read == keys
+
+    def test_reads_nothing_beyond_the_key(self):
+        console = FakeKernel32(typed="ca")
+
+        _hidden_console(console).read_key()
+
+        assert console.unread == "a"
+
+    def test_exhausted_input_reads_as_end_of_file(self):
+        backend = _hidden_console(FakeKernel32())
+
+        assert backend.read_key() == "EOF"
+
+    def test_redirected_input_reads_as_end_of_file(self):
+        backend = WindowsTerminalBackend(FakeKernel32(console_input=False, typed="cat"))
+        backend.enable_hidden_input()
+
+        assert backend.read_key() == "EOF"
+
+
+class TestWindowsWrite:
+    def test_text_appears_in_the_alternate_buffer_only(self):
+        console = FakeKernel32()
+        backend = _hidden_console(console)
+
+        backend.write('Epoch 2026    "café 🪐"\n')
+
+        assert console.shown_buffer.text == 'Epoch 2026    "café 🪐"\n'
+        assert console.original_buffer.text == ""
+
+    def test_text_written_in_pieces_arrives_whole(self):
+        console = FakeKernel32(write_limit=3)
+        backend = _hidden_console(console)
+
+        backend.write("Observation results 🪐 café\n")
+
+        assert console.shown_buffer.text == "Observation results 🪐 café\n"
+
+    @pytest.mark.parametrize("console", [FakeKernel32(writes_console=False), FakeKernel32(write_limit=0)])
+    def test_refused_write_stops_the_observation(self, console):
+        backend = _hidden_console(console)
+
+        with pytest.raises(OSError):
+            backend.write("Phase 24")
+
+    def test_refused_clearing_stops_the_observation(self):
+        backend = _hidden_console(FakeKernel32(writes_console=False))
+
+        with pytest.raises(OSError):
+            backend.clear_screen()
+
+    def test_writing_without_the_alternate_buffer_is_refused(self):
+        console = FakeKernel32()
+        backend = WindowsTerminalBackend(console)
+
+        with pytest.raises(RuntimeError):
+            backend.write("Phase 24")
+
+        assert console.original_buffer.text == ""
+
+    def test_clearing_erases_the_alternate_buffer(self):
+        console = FakeKernel32()
+        backend = _hidden_console(console)
+        backend.write("Gravitational constant: ")
+
+        backend.clear_screen()
+        backend.write("Observation results")
+
+        assert console.shown_buffer.text == "Observation results"
+        assert console.shown_buffer.cursor == (0, 0)
+
+    def test_clearing_without_the_alternate_buffer_is_refused(self):
+        console = FakeKernel32()
+
+        with pytest.raises(RuntimeError):
+            WindowsTerminalBackend(console).clear_screen()
+
+    def test_terminal_size_is_the_visible_window(self):
+        backend = _hidden_console(FakeKernel32(window=(100, 30)))
+
+        size = backend.terminal_size()
+
+        assert size == (100, 30)
+
+    def test_terminal_size_without_a_console_is_conventional(self):
+        size = WindowsTerminalBackend(FakeKernel32(console_output=False)).terminal_size()
+
+        assert size == (80, 24)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Linux and macOS terminals only")
