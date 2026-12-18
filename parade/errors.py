@@ -80,6 +80,9 @@ class TerminalProtectionError(ParadeError):
 class AlternateScreenRequiredError(TerminalProtectionError):
     """The alternate screen could not be confirmed."""
 
+    def __init__(self) -> None:
+        super().__init__("Alternate screen required. Run this command in a terminal that supports it.")
+
 
 class HiddenInputRequiredError(TerminalProtectionError):
     """Hidden input could not be confirmed."""

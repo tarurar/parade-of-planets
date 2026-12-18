@@ -1,7 +1,8 @@
 """Parade of Planets — command-line observatory.
 
 Observation commands take no arguments: the observer types every entry
-into a protected terminal session. A mistyped launch can still carry a
+into a protected terminal session, which starts only once the terminal
+confirms its alternate screen. A mistyped launch can still carry a
 private entry, so no diagnostic ever repeats the command line.
 """
 
@@ -13,6 +14,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from parade.errors import ParadeError
+from parade.terminal import ProtectedTerminal, TerminalBackend, system_terminal
 
 _LAUNCH_FAILED = 2
 _OBSERVATION_FAILED = 1
@@ -79,11 +81,11 @@ _COMMANDS = {
 }
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run the observatory and return the process exit status."""
+def main(argv: Sequence[str] | None = None, *, terminal: Callable[[], TerminalBackend] = system_terminal) -> int:
+    """Run the observatory on the observer's ``terminal`` and return the process exit status."""
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
-        return _launch(arguments)
+        return _launch(arguments, terminal)
     except ParadeError as error:
         return _report(str(error) or _UNEXPECTED_FAILURE, _OBSERVATION_FAILED)
     except KeyboardInterrupt:
@@ -92,14 +94,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _report(_UNEXPECTED_FAILURE, _OBSERVATION_FAILED)
 
 
-def _launch(arguments: list[str]) -> int:
+def _launch(arguments: list[str], terminal: Callable[[], TerminalBackend]) -> int:
     match arguments:
         case []:
             return _report(_NO_COMMAND, _LAUNCH_FAILED)
         case ["-h" | "--help"]:
             return _show(_overview())
         case [name] if name in _COMMANDS:
-            _COMMANDS[name].run()
+            with ProtectedTerminal(terminal()):
+                _COMMANDS[name].run()
             return 0
         case [name, "-h" | "--help"] if name in _COMMANDS:
             return _show(_command_help(name, _COMMANDS[name]))
