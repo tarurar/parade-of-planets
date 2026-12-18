@@ -420,7 +420,15 @@ class TestDeriveEpochKey:
 
         assert argon2_calls == []
 
-    @pytest.mark.parametrize("error", [HashingError("Memory allocation error"), MemoryError()])
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(HashingError("Memory allocation error"), id="memory-allocation-error"),
+            # Under a memory cap just above 2 GiB the memory fits but the four lanes' thread stacks do not.
+            pytest.param(HashingError("Threading failure"), id="threading-failure"),
+            pytest.param(MemoryError(), id="python-memory-error"),
+        ],
+    )
     def test_reports_insufficient_memory(self, monkeypatch, error):
         _fail_argon2_with(monkeypatch, error)
 
@@ -444,7 +452,7 @@ class TestDeriveEpochKey:
         assert [call["memory_cost"] for call in calls] == [2_097_152]
 
     def test_passes_other_calculation_failures_through(self, monkeypatch):
-        _fail_argon2_with(monkeypatch, HashingError("Threading failure"))
+        _fail_argon2_with(monkeypatch, HashingError("Output is too short"))
 
         with pytest.raises(HashingError) as excinfo:
             derive_epoch_key(CAFE_UNDER_STARS, 2026)

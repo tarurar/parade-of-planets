@@ -32,6 +32,7 @@ import pytest
 pty = pytest.importorskip("pty")
 fcntl = pytest.importorskip("fcntl")
 termios = pytest.importorskip("termios")
+resource = pytest.importorskip("resource")
 
 AltScreenMode = Literal["supported", "ignored", "unrecognized", "silent"]
 
@@ -176,6 +177,19 @@ def _control_from_terminal() -> None:
     fcntl.ioctl(2, termios.TIOCSCTTY, 0)
 
 
+def _start_session(address_space: int | None) -> Callable[[], None]:
+    """Prepare the command's process: cap its address space at ``address_space`` bytes if given, then
+    take the pseudo-terminal as its controlling terminal.
+    """
+
+    def start() -> None:
+        if address_space is not None:
+            resource.setrlimit(resource.RLIMIT_AS, (address_space, address_space))
+        _control_from_terminal()
+
+    return start
+
+
 def _input_source(stdin: bytes | IO[bytes] | None, device: int) -> int | IO[bytes]:
     if stdin is None:
         return device
@@ -188,6 +202,8 @@ class TerminalSession:
     The pseudo-terminal controls the command's session, and standard error
     always goes to it, as it would for an observer. Pass ``stdin`` bytes or
     an open file, or a ``stdout`` path, to redirect that stream instead.
+    Pass ``address_space`` to cap the command's virtual memory in bytes, as
+    on a computer short of memory.
     """
 
     def __init__(
@@ -201,6 +217,7 @@ class TerminalSession:
         stdout: Path | None = None,
         columns: int = 80,
         rows: int = 24,
+        address_space: int | None = None,
     ) -> None:
         self.terminal = terminal
         self._controller, device = _open_pty(columns, rows)
@@ -215,7 +232,7 @@ class TerminalSession:
                 cwd=cwd,
                 env=None if env is None else dict(env),
                 start_new_session=True,
-                preexec_fn=_control_from_terminal,
+                preexec_fn=_start_session(address_space),
             )
         finally:
             os.close(device)

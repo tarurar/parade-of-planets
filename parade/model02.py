@@ -87,7 +87,11 @@ def validate_phase(phase: int, epoch: int, cycle: int, *, orbital_model: str | i
     return phase
 
 
-_MEMORY_ALLOCATION_FAILURE = error_to_str(lib.ARGON2_MEMORY_ALLOCATION_ERROR)
+# Argon2 reserves all 2 GiB first and then starts one thread per lane. When memory runs short,
+# the reservation fails or, with the memory reserved, the thread stacks no longer fit.
+_MEMORY_SHORTAGES = frozenset(
+    error_to_str(code) for code in (lib.ARGON2_MEMORY_ALLOCATION_ERROR, lib.ARGON2_THREAD_FAIL)
+)
 
 
 def derive_epoch_key(
@@ -113,7 +117,7 @@ def derive_epoch_key(
     except MemoryError:
         raise _insufficient_memory() from None
     except HashingError as error:
-        if str(error) != _MEMORY_ALLOCATION_FAILURE:
+        if str(error) not in _MEMORY_SHORTAGES:
             raise
         raise _insufficient_memory() from None
 
