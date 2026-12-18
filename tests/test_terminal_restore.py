@@ -40,6 +40,7 @@ if sys.platform != "win32":
         VirtualTerminal,
         termios,
     )
+    from tests.test_posix_terminal import _turn_on
     from tests.test_protected_sessions import SHELL, _environment, _files, _shows, _workspace
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
@@ -49,6 +50,7 @@ SENTINEL = "secret sentinel boom"
 TYPEAHEAD = "fictional-typeahead-42"
 OBSERVATION_CANCELLED = "Observation cancelled.\n"
 UNEXPECTED_FAILURE = "Unexpected failure. The observatory stopped.\n"
+HIDDEN_INPUT_LOST = "Hidden input lost during observation. Session stopped.\n"
 RESULTS_FOOTER = "\nPress Enter to exit"
 RESTORED = ["enter", "hide", "restore", "leave"]
 
@@ -328,6 +330,28 @@ class TestTypingLeftUnreadAtAPosixTerminal:
         assert lflag & termios.ECHO
         assert lflag & termios.ICANON
         assert terminal.alternate_screen_requests == _rechecked(terminal.alternate_screen_requests)
+        assert terminal.normal_screen == ""
+
+    def test_typing_after_hidden_input_is_lost_never_reaches_the_next_program(self, capsys):
+        terminal = VirtualTerminal("supported")
+        with TerminalDevice(terminal) as device:
+            device.type_when_shown("Orbital model: ", "02\r2026\r3\r")
+            # Echo comes back on, as after stty echo in another shell, while the constant is typed: the
+            # session stops after its first key, and the rest of the constant waits unread in the terminal.
+            device.type_when_shown(
+                "Gravitational constant: ",
+                f"{CONSTANT}\r9\r{TYPEAHEAD}\r",
+                first=lambda: _turn_on(device.fd, termios.ECHO),
+            )
+            status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            unread = device.read_input(0.2)
+            lflag = termios.tcgetattr(device.fd)[3]
+
+        assert status == 1
+        assert capsys.readouterr().err == HIDDEN_INPUT_LOST
+        assert unread == b""
+        assert lflag & termios.ECHO
+        assert lflag & termios.ICANON
         assert terminal.normal_screen == ""
 
 

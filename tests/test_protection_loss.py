@@ -262,7 +262,8 @@ class TestWindowsConsoleLossDuringEntry:
 
         _, console = _console_lost_during_entry(capsys, command, index, loss)
 
-        assert console.unread == (_console_typing(entries[index:]) + "\r")[1:]
+        assert console.units_read == len(_console_typing(entries[:index])) + 1
+        assert console.unread == ""
         assert calculations == []
 
     @pytest.mark.parametrize(("command", "index", "loss"), _losses_during_entries(list(CONSOLE_LOSSES)))
@@ -295,6 +296,7 @@ class TestWindowsConsoleLossWhileViewingResults:
         assert outcome.stdout == ""
         assert [buffer.text for buffer in console.created_buffers] == [_results(transcript)]
         assert console.original_buffer.text == ""
-        assert console.unread == "\r"
+        assert console.units_read == len(_console_typing(entries)) + 1
+        assert console.unread == ""
         assert console.shows_original_buffer
         assert console.input_mode == DEFAULT_INPUT_MODE

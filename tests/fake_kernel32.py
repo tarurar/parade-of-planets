@@ -103,6 +103,11 @@ class FakeKernel32:
         return "".join(self._typed_units)
 
     @property
+    def units_read(self) -> int:
+        """How many typed code units the observatory has read, whatever became of the rest."""
+        return self._units_read
+
+    @property
     def open_handles(self) -> set[int]:
         return {handle for handle in [*self.buffers, *self.aliases] if handle != _ORIGINAL} - set(self.closed)
 
