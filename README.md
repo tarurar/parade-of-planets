@@ -70,12 +70,18 @@ gravitational constant, its confirmation and the constellation. Typing
 alternate screen, with the last three entries hidden:
 
 ```text
+Use a different epoch for each new constellation observed with the same gravitational constant.
 Orbital model: 02
 Epoch: 2026
 Gravitational constant:
 Confirm gravitational constant:
 Constellation for epoch 2026:
 ```
+
+`observe` and `chart` show the reminder on the first line once, at the
+start of the session, and need no reply to it. The observatory keeps no
+record of earlier epochs, so it cannot tell whether an epoch was used
+before. `interpret` and `read` never show it.
 
 The observatory then lists the phases to circle on the 2026 ephemeris:
 

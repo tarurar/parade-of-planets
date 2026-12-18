@@ -16,6 +16,7 @@ from tests.test_cli import (
     FIRST_PROMPT,
     HELP_INVOCATIONS,
     OBSERVATION_CANCELLED,
+    OPENING,
 )
 
 SHELL = "observer@fictional-observatory:~$ "
@@ -51,7 +52,7 @@ class TestConfirmedAlternateScreen:
 
         assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
         assert not terminal.on_alternate_screen
-        assert terminal.alternate_screen == FIRST_PROMPT
+        assert terminal.alternate_screen == OPENING[command] + FIRST_PROMPT
         assert terminal.normal_screen == SHELL + OBSERVATION_CANCELLED
         assert status == 130
 

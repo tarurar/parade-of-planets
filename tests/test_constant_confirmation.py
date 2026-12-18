@@ -11,6 +11,7 @@ from parade.cli import main
 from parade.constant import validate_new_gravitational_constant
 from parade.errors import UnsupportedUnicodeError, WeakGravitationalConstantError
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
+from tests.test_cli import EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS_2026
 
 CAFE_COMPOSED = "caf\u00e9 under stars"
@@ -89,14 +90,14 @@ CREATIONS = [
         "observe",
         ["02", "2026", "1"],
         ["c"],
-        "Orbital model: 02\nEpoch: 2026\nCycle: 1\n",
+        EPOCH_REMINDER + "Orbital model: 02\nEpoch: 2026\nCycle: 1\n",
         "Celestial body: \n" + _results("Epoch 2026    Cycle 1    Phase 24"),
     ),
     Creation(
         "chart",
         ["02", "2026"],
         ["cat"],
-        "Orbital model: 02\nEpoch: 2026\n",
+        EPOCH_REMINDER + "Orbital model: 02\nEpoch: 2026\n",
         "Constellation for epoch 2026: \n"
         + _results("Epoch 2026    Orbital model 02", "January     24", "February     9", "March        9"),
     ),

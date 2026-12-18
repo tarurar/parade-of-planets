@@ -21,7 +21,10 @@ ALTERNATE_SCREEN_REQUIRED = "Alternate screen required. Run this command in a te
 HIDDEN_INPUT_REQUIRED = "Hidden input required. Run this command in a terminal that can hide input.\n"
 OBSERVATION_CANCELLED = "Observation cancelled.\n"
 FIRST_PROMPT = "Orbital model: "
+EPOCH_REMINDER = "Use a different epoch for each new constellation observed with the same gravitational constant.\n"
 COMMANDS = ["observe", "interpret", "chart", "read"]
+# What each observation command shows before its first prompt: new observations open with the reminder.
+OPENING = {"observe": EPOCH_REMINDER, "interpret": "", "chart": EPOCH_REMINDER, "read": ""}
 HELP_FLAGS = ["-h", "--help"]
 
 HELP_INVOCATIONS = [[flag] for flag in HELP_FLAGS] + [[command, flag] for command in COMMANDS for flag in HELP_FLAGS]
@@ -215,7 +218,7 @@ class TestTerminalProtections:
 
         captured = capsys.readouterr()
         assert status == 130
-        assert backend.screen == FIRST_PROMPT
+        assert backend.screen == OPENING[command] + FIRST_PROMPT
         assert captured.out == ""
         assert captured.err == OBSERVATION_CANCELLED
         assert not backend.on_alternate_screen

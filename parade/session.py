@@ -7,6 +7,8 @@ are typed hidden and never shown. A new observation asks for the constant
 and a confirmation; reading an existing chart asks for it once. A
 correctable entry is asked for again with a message that names the field
 or cycle but never quotes the entry.
+A new observation opens with a reminder to use a different epoch for each
+new constellation; it needs no reply, and no earlier epoch is remembered.
 Results appear only on the alternate screen, until the observer presses
 Enter.
 """
@@ -47,10 +49,12 @@ _ENTER_ONE_BODY = "Enter one celestial body: a lowercase letter from a to z, or 
 _ENTER_CONSTELLATION = "Enter one to twelve celestial bodies: lowercase letters from a to z, or spaces for voids."
 _ENTER_PHASES = "Enter one to twelve marked days separated by commas, such as 24,9,9."
 _CONSTANTS_DIFFER = "Gravitational constants do not match. Enter both again."
+_EPOCH_REMINDER = "Use a different epoch for each new constellation observed with the same gravitational constant."
 
 
 def run_observe(terminal: ProtectedTerminal) -> None:
     """Show the phase of one celestial body in a chosen cycle, without showing the body."""
+    terminal.write_line(_EPOCH_REMINDER)
     model = prompt_orbital_model(terminal)
     epoch = prompt_epoch(terminal)
     cycle = prompt_cycle(terminal)
@@ -73,6 +77,7 @@ def run_interpret(terminal: ProtectedTerminal) -> None:
 
 def run_chart(terminal: ProtectedTerminal) -> None:
     """List the phase to mark in each cycle for a constellation, without showing the constellation."""
+    terminal.write_line(_EPOCH_REMINDER)
     model = prompt_orbital_model(terminal)
     epoch = prompt_epoch(terminal)
     constant = prompt_new_gravitational_constant(terminal)
