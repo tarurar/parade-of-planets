@@ -11,6 +11,7 @@ from parade.constant import validate_new_gravitational_constant
 from parade.errors import WeakGravitationalConstantError
 from parade.observatory import interpret_phase, read_constellation_chart
 from tests.fake_terminal import keystrokes
+from tests.test_cli import EPOCH_REMINDER
 from tests.test_constant_confirmation import (
     CAFE_BYTES,
     CAFE_COMPOSED,
@@ -141,7 +142,7 @@ class TestNewObservationPatterns:
         assert epoch_calculations == [(constant_bytes, 2026)]
 
 
-CHART_OPENING = "Orbital model: 02\nEpoch: 2026\n" + CONSTANT_PROMPT + WHITESPACE_ONLY + "\n" + PAIR
+CHART_OPENING = EPOCH_REMINDER + "Orbital model: 02\nEpoch: 2026\n" + CONSTANT_PROMPT + WHITESPACE_ONLY + "\n" + PAIR
 CONSTELLATION_PROMPT = "Constellation for epoch 2026: \n"
 MONTH_ROW = re.compile(r"(\w+) +\d+")
 
