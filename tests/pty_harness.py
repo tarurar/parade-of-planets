@@ -231,6 +231,10 @@ class TerminalSession:
         """Send keystrokes as the observer would type them."""
         os.write(self._controller, text.encode())
 
+    def send_signal(self, signum: int) -> None:
+        """Send the command a signal, as the system does when asked to stop it."""
+        self._process.send_signal(signum)
+
     def input_settings(self) -> list[Any]:
         """The pseudo-terminal's current input settings, as the command would read them."""
         device = os.open(self._device_name, os.O_RDWR | os.O_NOCTTY)

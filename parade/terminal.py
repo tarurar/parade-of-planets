@@ -119,7 +119,11 @@ class TerminalBackend(Protocol):
         ...
 
     def restore_input(self) -> None:
-        """Restore the input settings in place before hidden input, if it changed them."""
+        """Restore the input settings in place before hidden input, if it changed them.
+
+        Once hidden input was confirmed, typing not yet read belongs to the
+        observation and is discarded, so it never reaches the next program.
+        """
         ...
 
     def read_key(self) -> str:
@@ -273,6 +277,8 @@ class PosixTerminalBackend:
     Hidden input counts only when the input settings, read back after turning
     echo off, show neither echo nor newline echo. Redirected input never counts.
     Hidden input also turns line buffering off, so keys arrive one at a time.
+    Restoring the input settings after confirmed hidden input discards typing
+    not yet read.
     """
 
     def __init__(self, input_fd: int = 0, output_fd: int = 1, *, reply_timeout: float = _REPLY_TIMEOUT) -> None:
@@ -305,13 +311,13 @@ class PosixTerminalBackend:
         hidden = self._hide_input(self._original_input)
         if not hidden:
             with contextlib.suppress(termios.error):
-                self.restore_input()
+                self._restore_settings(self._original_input)
         return hidden
 
     def restore_input(self) -> None:
         if self._original_input is not None:
-            original, self._original_input = self._original_input, None
-            termios.tcsetattr(self._input_fd, termios.TCSANOW, original)
+            self._restore_settings(self._original_input)
+            termios.tcflush(self._input_fd, termios.TCIFLUSH)
 
     def read_key(self) -> str:
         byte = self._read_byte()
@@ -372,6 +378,10 @@ class PosixTerminalBackend:
         if timeout is not None and not select.select([self._input_fd], [], [], timeout)[0]:
             return None
         return os.read(self._input_fd, 1)
+
+    def _restore_settings(self, original: list[Any]) -> None:
+        self._original_input = None
+        termios.tcsetattr(self._input_fd, termios.TCSANOW, original)
 
     def _keep(self, byte: bytes | None) -> None:
         """Hold back a byte that belongs to the next key."""
@@ -496,6 +506,8 @@ class Kernel32(Protocol):
 
     def SetConsoleMode(self, handle: Handle, mode: int, /) -> int: ...
 
+    def FlushConsoleInputBuffer(self, handle: Handle, /) -> int: ...
+
     def ReadConsoleW(
         self,
         handle: Handle,
@@ -525,6 +537,8 @@ class WindowsTerminalBackend:
     Hidden input counts only when the console input mode, read back after
     turning echo off, shows no echo. Redirected input has no console mode.
     Hidden input also turns line input off, so keys arrive one at a time.
+    Restoring the input mode after confirmed hidden input discards typing
+    not yet read.
 
     Text goes to the alternate buffer itself, never to standard output,
     which still names the original buffer. Without virtual terminal input
@@ -567,13 +581,17 @@ class WindowsTerminalBackend:
         hidden_mode = self._original_input_mode & ~(_ENABLE_ECHO_INPUT | _ENABLE_LINE_INPUT)
         hidden = bool(self._kernel32.SetConsoleMode(self._input, hidden_mode)) and self._echo_off()
         if not hidden:
-            self.restore_input()
+            self._restore_mode(self._original_input_mode)
         return hidden
 
     def restore_input(self) -> None:
         if self._original_input_mode is not None:
-            self._kernel32.SetConsoleMode(self._input, self._original_input_mode)
-            self._original_input_mode = None
+            self._restore_mode(self._original_input_mode)
+            self._kernel32.FlushConsoleInputBuffer(self._input)
+
+    def _restore_mode(self, mode: int) -> None:
+        self._kernel32.SetConsoleMode(self._input, mode)
+        self._original_input_mode = None
 
     def read_key(self) -> str:
         unit = self._read_unit()
@@ -705,6 +723,7 @@ if sys.platform == "win32":  # pragma: no cover - needs a Windows console
             "CloseHandle": (bool_, [handle]),
             "GetConsoleMode": (bool_, [handle, ctypes.POINTER(dword)]),
             "SetConsoleMode": (bool_, [handle, dword]),
+            "FlushConsoleInputBuffer": (bool_, [handle]),
             "ReadConsoleW": (bool_, [handle, wintypes.LPWSTR, dword, ctypes.POINTER(dword), wintypes.LPVOID]),
             "WriteConsoleW": (bool_, [handle, wintypes.LPCWSTR, dword, ctypes.POINTER(dword), wintypes.LPVOID]),
             "FillConsoleOutputCharacterW": (bool_, [handle, wintypes.WCHAR, dword, coord, ctypes.POINTER(dword)]),

@@ -5,14 +5,21 @@ into a protected terminal session, which starts only once the terminal
 confirms its alternate screen and, separately, hidden input. A mistyped
 launch can still carry a private entry, so no diagnostic ever repeats the
 command line.
+
+However a session ends, leaving it restores the terminal: on completion,
+on cancellation with Ctrl-C or Ctrl-D, on a termination request from the
+system and on an unexpected failure.
 """
 
 from __future__ import annotations
 
+import contextlib
+import signal
 import sys
 import textwrap
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from types import FrameType
 
 from parade.errors import ParadeError
 from parade.session import run_chart, run_interpret, run_observe, run_read
@@ -21,6 +28,7 @@ from parade.terminal import ProtectedTerminal, TerminalBackend, system_terminal
 _LAUNCH_FAILED = 2
 _OBSERVATION_FAILED = 1
 _OBSERVATION_CANCELLED = 130
+_OBSERVATION_TERMINATED = 128 + signal.SIGTERM
 
 _NO_COMMAND = "Choose an observation command. Run 'parade --help' to see them."
 _UNKNOWN_COMMAND = "Unknown command or option. Run 'parade --help' to see the observation commands."
@@ -38,6 +46,10 @@ _PRIVACY = (
     "the epoch, the gravitational constant and your observations in a protected terminal session, "
     "so none of them appears on the command line. Print blank ephemerides with parade-print."
 )
+
+
+class _TerminationRequested(BaseException):
+    """The system asked the observatory to stop. Like Ctrl-C, no handler for ordinary failures catches it."""
 
 
 @dataclass(frozen=True)
@@ -87,6 +99,8 @@ def main(argv: Sequence[str] | None = None, *, terminal: Callable[[], TerminalBa
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
         return _launch(arguments, terminal)
+    except _TerminationRequested:
+        return _report(_CANCELLED, _OBSERVATION_TERMINATED)
     except ParadeError as error:
         return _report(str(error) or _UNEXPECTED_FAILURE, _OBSERVATION_FAILED)
     except (KeyboardInterrupt, EOFError):
@@ -102,7 +116,7 @@ def _launch(arguments: list[str], terminal: Callable[[], TerminalBackend]) -> in
         case ["-h" | "--help"]:
             return _show(_overview())
         case [name] if name in _COMMANDS:
-            with ProtectedTerminal(terminal()) as protected:
+            with _stop_on_termination_request(), ProtectedTerminal(terminal()) as protected:
                 _COMMANDS[name].run(protected)
             return 0
         case [name, "-h" | "--help"] if name in _COMMANDS:
@@ -111,6 +125,24 @@ def _launch(arguments: list[str], terminal: Callable[[], TerminalBackend]) -> in
             return _report(_UNEXPECTED_ARGUMENTS, _LAUNCH_FAILED)
         case _:
             return _report(_UNKNOWN_COMMAND, _LAUNCH_FAILED)
+
+
+@contextlib.contextmanager
+def _stop_on_termination_request() -> Iterator[None]:
+    """Turn a termination request into an exception, so the protected session restores the terminal on its way out.
+
+    The handler in place before stays out of the session and returns afterwards.
+    """
+    previous = signal.signal(signal.SIGTERM, _request_termination)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
+def _request_termination(signum: int, frame: FrameType | None) -> None:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # A repeated request must not interrupt the restoration.
+    raise _TerminationRequested
 
 
 def _overview() -> str:
