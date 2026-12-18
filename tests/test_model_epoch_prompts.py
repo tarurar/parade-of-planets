@@ -41,7 +41,9 @@ EPOCH_SENTINEL = "epoch-secret-42"
 
 UNSUPPORTED_MODELS = ["", "1", "01", "3", "03", "002", "v1", "model 02", MODEL_SENTINEL]
 YEARS_OUTSIDE_THE_CALENDAR = ["0", "0000", "-1", "10000"]
-NOT_A_YEAR = ["", EPOCH_SENTINEL, "2026.5", "+2026", " 2026", "9999999999999", "٢٠٢٦"]
+# More digits than Python converts to an integer by default (4300), so length alone must reject them.
+TOO_MANY_DIGITS = pytest.param("9" * 5000, id="5000-nines")
+NOT_A_YEAR = ["", EPOCH_SENTINEL, "2026.5", "+2026", " 2026", "9999999999999", TOO_MANY_DIGITS, "٢٠٢٦"]
 
 # Entries after the epoch, and the rows they show, for the 2026 reference observations.
 REFERENCE_OBSERVATIONS: dict[str, tuple[list[str], list[str]]] = {
