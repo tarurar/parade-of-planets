@@ -3,19 +3,11 @@
 import hmac
 import unicodedata
 
+from parade.errors import UnsupportedUnicodeError
+
 # Unassigned code points (Unicode stabilized strings) and lone surrogates,
 # which have no UTF-8 encoding.
 _UNSUPPORTED_CATEGORIES = frozenset({"Cn", "Cs"})
-
-
-class UnsupportedUnicodeError(ValueError):
-    """The gravitational constant contains a character this release cannot read."""
-
-    def __init__(self) -> None:
-        super().__init__(
-            "Unsupported character in gravitational constant. "
-            "Update the observatory software and keep the orbital model printed on the chart."
-        )
 
 
 def normalize_gravitational_constant_text(phrase: str) -> str:
