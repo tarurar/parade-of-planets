@@ -2,8 +2,9 @@
 
 Observation commands take no arguments: the observer types every entry
 into a protected terminal session, which starts only once the terminal
-confirms its alternate screen. A mistyped launch can still carry a
-private entry, so no diagnostic ever repeats the command line.
+confirms its alternate screen and, separately, hidden input. A mistyped
+launch can still carry a private entry, so no diagnostic ever repeats the
+command line.
 """
 
 from __future__ import annotations

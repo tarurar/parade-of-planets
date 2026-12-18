@@ -1,4 +1,4 @@
-"""Confirming the alternate screen on Linux and macOS terminals."""
+"""Confirming the alternate screen and hidden input on Linux and macOS terminals."""
 
 from __future__ import annotations
 
@@ -10,9 +10,13 @@ import time
 import pytest
 
 from parade.terminal import PosixTerminalBackend
+from tests.faulty_termios import FaultyTermios
 from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalDevice, VirtualTerminal, pty, termios
 
 QUICK_REPLY = 0.2
+PROMPT = "fictional prompt$ "
+ENTRY = "fictional-sentinel-phrase-42"
+FAULTS = ["refused", "ignored", "unreadable", "unconfirmed"]
 
 
 def _backend(device: TerminalDevice) -> PosixTerminalBackend:
@@ -188,3 +192,134 @@ class TestNonInteractiveStreams:
         os.close(input_write)
         assert not confirmed
         assert terminal.alternate_screen_requests == []
+
+
+def _echo_flags(fd: int) -> int:
+    return termios.tcgetattr(fd)[3] & (termios.ECHO | termios.ECHONL)
+
+
+def _echo_newlines(fd: int) -> None:
+    settings = termios.tcgetattr(fd)
+    settings[3] |= termios.ECHONL
+    termios.tcsetattr(fd, termios.TCSANOW, settings)
+
+
+class TestConfirmedHiddenInput:
+    def test_confirmed_hidden_input_turns_echo_off(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            confirmed = _backend(device).enable_hidden_input()
+            echo = _echo_flags(device.fd)
+
+        assert confirmed
+        assert echo == 0
+
+    def test_typing_stays_off_the_screen(self):
+        terminal = VirtualTerminal(normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            _backend(device).enable_hidden_input()
+            device.type(f"{ENTRY}\r")
+            typed = device.read_input()
+
+        assert typed == f"{ENTRY}\n".encode()
+        assert terminal.normal_screen == PROMPT
+
+    def test_newlines_stay_off_the_screen_when_the_terminal_echoes_them(self):
+        terminal = VirtualTerminal(normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            _echo_newlines(device.fd)
+            _backend(device).enable_hidden_input()
+            device.type(f"{ENTRY}\r")
+            device.read_input()
+
+        assert terminal.normal_screen == PROMPT
+
+    def test_hidden_input_holds_after_confirming_the_alternate_screen(self):
+        with TerminalDevice(VirtualTerminal("supported")) as device:
+            backend = _backend(device)
+            backend.enter_alternate_screen()
+            confirmed = backend.enable_hidden_input()
+            echo = _echo_flags(device.fd)
+
+        assert confirmed
+        assert echo == 0
+
+    def test_hidden_input_does_not_depend_on_the_alternate_screen(self):
+        with TerminalDevice(VirtualTerminal("ignored")) as device:
+            backend = _backend(device)
+            backend.enter_alternate_screen()
+            confirmed = backend.enable_hidden_input()
+
+        assert confirmed
+
+    def test_restoring_brings_back_the_original_settings(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            before = termios.tcgetattr(device.fd)
+            backend = _backend(device)
+            backend.enable_hidden_input()
+            backend.restore_input()
+            after = termios.tcgetattr(device.fd)
+
+        assert after == before
+
+    def test_restoring_without_hiding_changes_nothing(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            before = termios.tcgetattr(device.fd)
+            _backend(device).restore_input()
+            after = termios.tcgetattr(device.fd)
+
+        assert after == before
+
+
+class TestUnavailableHiddenInput:
+    @pytest.mark.parametrize("fault", FAULTS)
+    def test_terminal_that_cannot_hide_input_is_refused_and_left_as_it_was(self, fault):
+        with TerminalDevice(VirtualTerminal()) as device:
+            before = termios.tcgetattr(device.fd)
+            with FaultyTermios(fault):
+                confirmed = _backend(device).enable_hidden_input()
+            after = termios.tcgetattr(device.fd)
+
+        assert not confirmed
+        assert after == before
+
+    def test_terminal_that_keeps_echoing_newlines_is_refused(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            _echo_newlines(device.fd)
+            before = termios.tcgetattr(device.fd)
+            with FaultyTermios("ignored", flag=termios.ECHONL):
+                confirmed = _backend(device).enable_hidden_input()
+            after = termios.tcgetattr(device.fd)
+
+        assert not confirmed
+        assert after == before
+
+    def test_redirected_input_is_refused_without_reading_it(self):
+        terminal = VirtualTerminal(normal_screen=PROMPT)
+        input_read, input_write = os.pipe()
+        os.write(input_write, f"{ENTRY}\n".encode())
+
+        with TerminalDevice(terminal) as device:
+            confirmed = PosixTerminalBackend(input_read, device.fd, reply_timeout=QUICK_REPLY).enable_hidden_input()
+
+        unread = _unread(input_read)
+        os.close(input_read)
+        os.close(input_write)
+        assert not confirmed
+        assert unread == f"{ENTRY}\n".encode()
+        assert terminal.normal_screen == PROMPT
+
+    def test_input_from_a_file_is_refused_without_reading_it(self, tmp_path):
+        terminal = VirtualTerminal(normal_screen=PROMPT)
+        entries = tmp_path / "entries.txt"
+        entries.write_text(f"{ENTRY}\n")
+
+        with entries.open("rb") as stdin, TerminalDevice(terminal) as device:
+            backend = PosixTerminalBackend(stdin.fileno(), device.fd, reply_timeout=QUICK_REPLY)
+            confirmed = backend.enable_hidden_input()
+            offset = os.lseek(stdin.fileno(), 0, os.SEEK_CUR)
+
+        assert not confirmed
+        assert offset == 0
+        assert terminal.normal_screen == PROMPT

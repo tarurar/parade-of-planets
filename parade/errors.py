@@ -87,6 +87,9 @@ class AlternateScreenRequiredError(TerminalProtectionError):
 class HiddenInputRequiredError(TerminalProtectionError):
     """Hidden input could not be confirmed."""
 
+    def __init__(self) -> None:
+        super().__init__("Hidden input required. Run this command in a terminal that can hide input.")
+
 
 class ProtectionLostError(TerminalProtectionError):
     """A terminal protection stopped working during an observation."""

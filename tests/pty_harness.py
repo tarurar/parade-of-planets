@@ -24,7 +24,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import IO, Any, Literal
 
 import pytest
 
@@ -168,12 +168,18 @@ def _control_from_terminal() -> None:
     fcntl.ioctl(2, termios.TIOCSCTTY, 0)
 
 
+def _input_source(stdin: bytes | IO[bytes] | None, device: int) -> int | IO[bytes]:
+    if stdin is None:
+        return device
+    return subprocess.PIPE if isinstance(stdin, bytes) else stdin
+
+
 class TerminalSession:
     """A command running on a pseudo-terminal displayed by a ``VirtualTerminal``.
 
     The pseudo-terminal controls the command's session, and standard error
     always goes to it, as it would for an observer. Pass ``stdin`` bytes or
-    a ``stdout`` path to redirect that stream instead.
+    an open file, or a ``stdout`` path, to redirect that stream instead.
     """
 
     def __init__(
@@ -183,18 +189,19 @@ class TerminalSession:
         *,
         cwd: Path,
         env: Mapping[str, str] | None = None,
-        stdin: bytes | None = None,
+        stdin: bytes | IO[bytes] | None = None,
         stdout: Path | None = None,
         columns: int = 80,
         rows: int = 24,
     ) -> None:
         self.terminal = terminal
         self._controller, device = _open_pty(columns, rows)
+        self._device_name = os.ttyname(device)
         output = None if stdout is None else stdout.open("wb")
         try:
             self._process = subprocess.Popen(
                 list(argv),
-                stdin=device if stdin is None else subprocess.PIPE,
+                stdin=_input_source(stdin, device),
                 stdout=device if output is None else output,
                 stderr=device,
                 cwd=cwd,
@@ -206,8 +213,8 @@ class TerminalSession:
             os.close(device)
             if output is not None:
                 output.close()
-        if self._process.stdin is not None:
-            self._process.stdin.write(stdin or b"")
+        if self._process.stdin is not None and isinstance(stdin, bytes):
+            self._process.stdin.write(stdin)
             self._process.stdin.close()
         self._open = True
 
@@ -220,6 +227,14 @@ class TerminalSession:
     def type(self, text: str) -> None:
         """Send keystrokes as the observer would type them."""
         os.write(self._controller, text.encode())
+
+    def input_settings(self) -> list[Any]:
+        """The pseudo-terminal's current input settings, as the command would read them."""
+        device = os.open(self._device_name, os.O_RDWR | os.O_NOCTTY)
+        try:
+            return termios.tcgetattr(device)
+        finally:
+            os.close(device)
 
     def wait_for(self, condition: Callable[[VirtualTerminal], bool], timeout: float = 10.0) -> None:
         """Keep displaying output until ``condition`` holds for the terminal."""
@@ -276,6 +291,15 @@ class TerminalDevice:
         self._thread.join()
         os.close(self.fd)
         os.close(self._controller)
+
+    def type(self, text: str) -> None:
+        """Send keystrokes as the observer would type them."""
+        os.write(self._controller, text.encode())
+
+    def read_input(self, timeout: float = 2.0) -> bytes:
+        """Read what is waiting on the device end, as the code under test would."""
+        readable, _, _ = select.select([self.fd], [], [], timeout)
+        return os.read(self.fd, _READ_SIZE) if readable else b""
 
     def _serve(self) -> None:
         while not self._stop.is_set():

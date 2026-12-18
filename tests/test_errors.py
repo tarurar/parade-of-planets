@@ -82,3 +82,8 @@ class TestSafeMessages:
         error = AlternateScreenRequiredError()
 
         assert str(error) == "Alternate screen required. Run this command in a terminal that supports it."
+
+    def test_hidden_input_error_tells_the_observer_what_to_do(self):
+        error = HiddenInputRequiredError()
+
+        assert str(error) == "Hidden input required. Run this command in a terminal that can hide input."
