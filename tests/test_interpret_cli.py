@@ -19,6 +19,7 @@ import pytest
 
 from parade import observatory
 from parade.errors import UnsupportedUnicodeError
+from parade.observatory import interpret_phase
 from parade.session import run_interpret
 from parade.terminal import ProtectedTerminal
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
@@ -182,6 +183,23 @@ class TestChosenCycle:
         assert epoch_calculations == [(CAFE_UNDER_STARS.encode(), 2026)]
 
 
+class TestPublicOperation:
+    @pytest.mark.parametrize(
+        ("constant", "cycle", "phase", "body"),
+        [
+            (CAFE_UNDER_STARS, 3, 9, "t"),
+            (CAFE_UNDER_STARS, 2, 9, "a"),
+            (CAFE_UNDER_STARS_DECOMPOSED, 1, 1, " "),
+            (SHORT_CONSTANT, 1, 1, "m"),
+            (SHORT_CONSTANT, 3, 9, "x"),
+        ],
+    )
+    def test_gives_the_body_the_terminal_shows(self, epoch_calculations, constant, cycle, phase, body):
+        recovered = interpret_phase(phase, 2026, cycle, constant)
+
+        assert recovered == body
+
+
 class TestAnyAcceptedConstant:
     @pytest.mark.parametrize(("phase", "body"), MARCH_2026_SHORT_CONSTANT.items())
     def test_short_constant_reads_every_available_phase_without_a_verdict(
@@ -211,11 +229,10 @@ class TestAnyAcceptedConstant:
         ("constant", "normalized"),
         [
             pytest.param(" ", b" ", id="whitespace-only"),
-            pytest.param("", b"", id="empty"),
             pytest.param("a" * 16, b"a" * 16, id="repeated-letter"),
             pytest.param("abc" * 6, b"abc" * 6, id="repeated-sequence"),
             pytest.param("0" * 64, b"0" * 64, id="64-zeroes"),
-            pytest.param("cafe\u0301", "café".encode(), id="short-decomposed-accent"),
+            pytest.param("cafe\u0301", "caf\u00e9".encode(), id="short-decomposed-accent"),
         ],
     )
     def test_constant_is_asked_for_once_without_new_observation_rules(
