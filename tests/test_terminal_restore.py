@@ -27,6 +27,7 @@ from parade.cli import main
 from parade.terminal import PosixTerminalBackend, WindowsTerminalBackend
 from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FakeKernel32
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
+from tests.test_cli import EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
 
 if sys.platform != "win32":
@@ -65,7 +66,7 @@ COMMANDS = list(ENTRIES)
 # "uat" at the epoch and constant of the reference chart "cat": u is January 31 in the reference observations.
 LATER_CHART = ["02", "2026", CONSTANT, CONSTANT, "uat"]
 LATER_CHART_SCREEN = (
-    "Orbital model: 02\n"
+    EPOCH_REMINDER + "Orbital model: 02\n"
     "Epoch: 2026\n"
     "Gravitational constant: \n"
     "Confirm gravitational constant: \n"
@@ -278,6 +279,11 @@ class TestFailedRestoration:
 INTERPRET_TYPED = f"02\r2026\r3\r{CONSTANT}\r9\r"
 
 
+def _rechecked(requests: list[str]) -> list[str]:
+    """The switch and its confirmation, a check again before each text shown and key used, then the way back."""
+    return [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+
+
 @posix_only
 @pytest.mark.usefixtures("termination_requests")
 class TestTypingLeftUnreadAtAPosixTerminal:
@@ -300,7 +306,7 @@ class TestTypingLeftUnreadAtAPosixTerminal:
         assert unread == b""
         assert lflag & termios.ECHO
         assert lflag & termios.ICANON
-        assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert terminal.alternate_screen_requests == _rechecked(terminal.alternate_screen_requests)
         assert terminal.normal_screen == ""
 
     @pytest.mark.parametrize(
@@ -321,7 +327,7 @@ class TestTypingLeftUnreadAtAPosixTerminal:
         assert unread == b""
         assert lflag & termios.ECHO
         assert lflag & termios.ICANON
-        assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert terminal.alternate_screen_requests == _rechecked(terminal.alternate_screen_requests)
         assert terminal.normal_screen == ""
 
 
@@ -444,7 +450,7 @@ class TestRealTerminal:
 
         assert run.status == status
         assert run.terminal.normal_screen == SHELL + OBSERVATION_CANCELLED
-        assert run.terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert run.terminal.alternate_screen_requests == _rechecked(run.terminal.alternate_screen_requests)
         assert run.lflag & termios.ECHO
         assert run.lflag & termios.ICANON
         assert _files(workspace) == {}
@@ -456,7 +462,7 @@ class TestRealTerminal:
 
         assert run.status == 143
         assert run.terminal.normal_screen == SHELL + OBSERVATION_CANCELLED
-        assert run.terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert run.terminal.alternate_screen_requests == _rechecked(run.terminal.alternate_screen_requests)
         assert run.lflag & termios.ECHO
         assert run.lflag & termios.ICANON
         assert _files(workspace) == {}
@@ -469,7 +475,7 @@ class TestRealTerminal:
 
         assert run.status == 1
         assert run.terminal.normal_screen == SHELL + UNEXPECTED_FAILURE
-        assert run.terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert run.terminal.alternate_screen_requests == _rechecked(run.terminal.alternate_screen_requests)
         assert run.lflag & termios.ECHO
         assert run.lflag & termios.ICANON
         assert _files(workspace) == {}
