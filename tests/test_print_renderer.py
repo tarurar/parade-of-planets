@@ -1,7 +1,55 @@
 import os
+import re
 import tempfile
 
+import pytest
+
 from parade.print.renderer import render_ephemeris_pdf
+
+_COUNT_ERROR = "Epoch count must be at least 1."
+_RANGE_ERROR = "First and last epochs must be between 0001 and 9999."
+
+_REJECTED_RANGES = [
+    pytest.param(2026, 0, _COUNT_ERROR, id="zero-count"),
+    pytest.param(2026, -1, _COUNT_ERROR, id="negative-count"),
+    pytest.param(0, 1, _RANGE_ERROR, id="start-before-0001"),
+    pytest.param(10000, 1, _RANGE_ERROR, id="start-after-9999"),
+    pytest.param(9999, 2, _RANGE_ERROR, id="last-after-9999"),
+]
+
+_ACCEPTED_RANGES = [
+    pytest.param(1, 1, id="single-0001"),
+    pytest.param(9999, 1, id="single-9999"),
+    pytest.param(9998, 2, id="9998-through-9999"),
+]
+
+
+class TestRenderEpochRange:
+    @pytest.mark.parametrize(("start", "years", "message"), _REJECTED_RANGES)
+    def test_rejects_range_without_creating_file(self, tmp_path, start, years, message):
+        path = tmp_path / "ephemeris.pdf"
+
+        with pytest.raises(ValueError, match=re.escape(message)):
+            render_ephemeris_pdf(start, years, str(path))
+
+        assert not path.exists()
+
+    def test_rejected_range_leaves_existing_file_unchanged(self, tmp_path):
+        path = tmp_path / "ephemeris.pdf"
+        path.write_bytes(b"earlier ephemeris")
+
+        with pytest.raises(ValueError, match=re.escape(_RANGE_ERROR)):
+            render_ephemeris_pdf(9999, 2, str(path))
+
+        assert path.read_bytes() == b"earlier ephemeris"
+
+    @pytest.mark.parametrize(("start", "years"), _ACCEPTED_RANGES)
+    def test_accepts_range_within_0001_through_9999(self, tmp_path, start, years):
+        path = tmp_path / "ephemeris.pdf"
+
+        render_ephemeris_pdf(start, years, str(path))
+
+        assert _count_pdf_pages(str(path)) == 1
 
 
 class TestRenderEphemerisPdf:

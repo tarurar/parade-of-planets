@@ -1,8 +1,29 @@
 import os
+import shutil
+import subprocess
+import sys
+import sysconfig
 
 import pytest
 
 from parade.print.cli import _default_filename, main
+
+_COUNT_ERROR = "Epoch count must be at least 1."
+_RANGE_ERROR = "First and last epochs must be between 0001 and 9999."
+
+_REJECTED_RANGES = [
+    pytest.param("2026", "0", _COUNT_ERROR, id="zero-count"),
+    pytest.param("2026", "-1", _COUNT_ERROR, id="negative-count"),
+    pytest.param("0", "1", _RANGE_ERROR, id="start-before-0001"),
+    pytest.param("10000", "1", _RANGE_ERROR, id="start-after-9999"),
+    pytest.param("9999", "2", _RANGE_ERROR, id="last-after-9999"),
+]
+
+_ACCEPTED_RANGES = [
+    pytest.param("1", "1", "parade_1_1y.pdf", id="single-0001"),
+    pytest.param("9999", "1", "parade_9999_1y.pdf", id="single-9999"),
+    pytest.param("9998", "2", "parade_9998_2y.pdf", id="9998-through-9999"),
+]
 
 
 class TestDefaultFilename:
@@ -30,13 +51,41 @@ class TestPrintCli:
         main(["--start", "2026", "--years", "2", "--output", output])
         assert os.path.exists(output)
 
-    def test_rejects_zero_years(self):
-        with pytest.raises(SystemExit):
-            main(["--start", "2026", "--years", "0"])
+    @pytest.mark.parametrize(("start", "years", "message"), _REJECTED_RANGES)
+    def test_rejects_range_without_default_output(self, capsys, tmp_path, monkeypatch, start, years, message):
+        monkeypatch.chdir(tmp_path)
 
-    def test_rejects_negative_years(self):
-        with pytest.raises(SystemExit):
-            main(["--start", "2026", "--years", "-1"])
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--start", start, "--years", years])
+
+        captured = capsys.readouterr()
+        assert excinfo.value.code != 0
+        assert captured.err.strip() == message
+        assert captured.out == ""
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize(("start", "years", "message"), _REJECTED_RANGES)
+    def test_rejects_range_without_custom_output(self, capsys, tmp_path, start, years, message):
+        output = tmp_path / "custom.pdf"
+
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--start", start, "--years", years, "--output", str(output)])
+
+        captured = capsys.readouterr()
+        assert excinfo.value.code != 0
+        assert captured.err.strip() == message
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize(("start", "years", "expected"), _ACCEPTED_RANGES)
+    def test_accepts_boundary_range_with_default_output(self, capsys, tmp_path, monkeypatch, start, years, expected):
+        monkeypatch.chdir(tmp_path)
+
+        main(["--start", start, "--years", years])
+
+        captured = capsys.readouterr()
+        assert captured.out.strip() == expected
+        assert captured.err == ""
+        assert [entry.name for entry in tmp_path.iterdir()] == [expected]
 
     def test_missing_start_exits(self):
         with pytest.raises(SystemExit):
@@ -45,3 +94,63 @@ class TestPrintCli:
     def test_missing_years_exits(self):
         with pytest.raises(SystemExit):
             main(["--start", "2026"])
+
+
+def _installed_command() -> list[str]:
+    script = shutil.which("parade-print", path=sysconfig.get_path("scripts"))
+    assert script is not None, "parade-print is not installed in this environment"
+    return [script]
+
+
+_ENTRY_POINTS = [
+    pytest.param(_installed_command, id="parade-print"),
+    pytest.param(lambda: [sys.executable, "-m", "parade.print.cli"], id="python-m"),
+]
+
+
+class TestPrintEntryPoints:
+    @pytest.mark.parametrize("command", _ENTRY_POINTS)
+    def test_prints_range_ending_at_9999(self, tmp_path, command):
+        result = subprocess.run(
+            [*command(), "--start", "9998", "--years", "2"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 0
+        assert result.stdout.strip() == "parade_9998_2y.pdf"
+        assert result.stderr == ""
+        assert [entry.name for entry in tmp_path.iterdir()] == ["parade_9998_2y.pdf"]
+
+    @pytest.mark.parametrize("command", _ENTRY_POINTS)
+    def test_rejects_range_past_9999_without_default_output(self, tmp_path, command):
+        result = subprocess.run(
+            [*command(), "--start", "9999", "--years", "2"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode != 0
+        assert result.stderr.strip() == _RANGE_ERROR
+        assert result.stdout == ""
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("command", _ENTRY_POINTS)
+    def test_rejects_range_past_9999_without_custom_output(self, tmp_path, command):
+        output = tmp_path / "custom.pdf"
+
+        result = subprocess.run(
+            [*command(), "--start", "9999", "--years", "2", "--output", str(output)],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode != 0
+        assert result.stderr.strip() == _RANGE_ERROR
+        assert list(tmp_path.iterdir()) == []
