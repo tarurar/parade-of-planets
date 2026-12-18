@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
+import sysconfig
 
 import pytest
 
-from tests.pty_harness import ENTER, LEAVE, QUERY, VirtualTerminal, run_in_terminal
+from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal, run_in_terminal
 from tests.test_cli import ALTERNATE_SCREEN_REQUIRED, COMMANDS, ENTRY_POINTS, HELP_INVOCATIONS, SESSION_UNAVAILABLE
 
 SHELL = "observer@fictional-observatory:~$ "
@@ -16,6 +18,13 @@ UNCONFIRMED_MODES = ["ignored", "unrecognized", "silent"]
 
 def _parade(*arguments: str) -> list[str]:
     return [sys.executable, "-m", "parade", *arguments]
+
+
+def _installed_parade_print() -> str:
+    script = shutil.which("parade-print", path=sysconfig.get_path("scripts"))
+    if script is None:
+        pytest.fail("The installed parade-print command is missing. Install the package before testing.")
+    return script
 
 
 class TestConfirmedAlternateScreen:
@@ -69,6 +78,21 @@ class TestRefusedAlternateScreen:
         assert terminal.alternate_screen_requests == []
 
 
+class TestCancellation:
+    def test_cancelling_while_awaiting_confirmation_restores_the_screen(self, tmp_path):
+        terminal = VirtualTerminal("silent", normal_screen=SHELL)
+
+        with TerminalSession(_parade("observe"), terminal, cwd=tmp_path) as session:
+            session.wait_for(lambda shown: QUERY in shown.alternate_screen_requests)
+            session.type("\x03")
+            status = session.wait()
+
+        assert status == 130
+        assert not terminal.on_alternate_screen
+        assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert terminal.normal_screen == SHELL + "Observation cancelled.\n"
+
+
 class TestExemptions:
     @pytest.mark.parametrize("arguments", HELP_INVOCATIONS)
     def test_help_needs_no_alternate_screen(self, tmp_path, arguments):
@@ -85,7 +109,7 @@ class TestExemptions:
         output = tmp_path / "ephemeris.pdf"
         arguments = ["--start", "2026", "--years", "1", "--output", str(output)]
 
-        status = run_in_terminal([sys.executable, "-m", "parade.print.cli", *arguments], terminal, cwd=tmp_path)
+        status = run_in_terminal([_installed_parade_print(), *arguments], terminal, cwd=tmp_path)
 
         assert status == 0
         assert terminal.alternate_screen_requests == []

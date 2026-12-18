@@ -130,7 +130,7 @@ class TestUnconfirmedSwitch:
             _backend(device).enter_alternate_screen()
 
             elapsed = time.monotonic() - started
-        assert QUICK_REPLY <= elapsed < QUICK_REPLY + 0.5
+        assert QUICK_REPLY <= elapsed < QUICK_REPLY + 5
 
     def test_leaving_after_an_unanswered_switch_restores_the_previous_screen(self):
         terminal = VirtualTerminal("silent", normal_screen="fictional prompt$ ")

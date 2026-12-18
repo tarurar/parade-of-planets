@@ -160,11 +160,20 @@ def _relay(controller: int, terminal: VirtualTerminal, timeout: float) -> bool:
     return True
 
 
+def _control_from_terminal() -> None:
+    """Make the pseudo-terminal on standard error the new session's controlling terminal.
+
+    Typing Ctrl-C then interrupts the command, as it would for an observer.
+    """
+    fcntl.ioctl(2, termios.TIOCSCTTY, 0)
+
+
 class TerminalSession:
     """A command running on a pseudo-terminal displayed by a ``VirtualTerminal``.
 
-    Standard error always goes to the terminal, as it would for an observer.
-    Pass ``stdin`` bytes or a ``stdout`` path to redirect that stream instead.
+    The pseudo-terminal controls the command's session, and standard error
+    always goes to it, as it would for an observer. Pass ``stdin`` bytes or
+    a ``stdout`` path to redirect that stream instead.
     """
 
     def __init__(
@@ -191,6 +200,7 @@ class TerminalSession:
                 cwd=cwd,
                 env=None if env is None else dict(env),
                 start_new_session=True,
+                preexec_fn=_control_from_terminal,
             )
         finally:
             os.close(device)
