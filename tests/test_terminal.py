@@ -6,13 +6,19 @@ import sys
 
 import pytest
 
-from parade.errors import AlternateScreenRequiredError, HiddenInputRequiredError
+from parade.errors import AlternateScreenRequiredError, HiddenInputRequiredError, ProtectionLostError
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal, WindowsTerminalBackend, system_terminal
 from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FakeKernel32
-from tests.fake_terminal import FakeTerminalBackend, keystrokes
+from tests.fake_terminal import ALTERNATE_SCREEN_LOST, HIDDEN_INPUT_LOST, FakeTerminalBackend, keystrokes
 
 ALTERNATE_SCREEN_REQUIRED = "Alternate screen required. Run this command in a terminal that supports it."
 HIDDEN_INPUT_REQUIRED = "Hidden input required. Run this command in a terminal that can hide input."
+ALTERNATE_SCREEN_LOST_MESSAGE = "Alternate screen lost during observation. Session stopped."
+HIDDEN_INPUT_LOST_MESSAGE = "Hidden input lost during observation. Session stopped."
+LOSSES = [
+    pytest.param(ALTERNATE_SCREEN_LOST, ALTERNATE_SCREEN_LOST_MESSAGE, id="alternate-screen"),
+    pytest.param(HIDDEN_INPUT_LOST, HIDDEN_INPUT_LOST_MESSAGE, id="hidden-input"),
+]
 
 
 class _ObservationFailed(Exception):
@@ -321,6 +327,110 @@ class TestOutsideTheProtectedSession:
         assert backend.screen + backend.normal_screen == ""
 
 
+class TestLostProtection:
+    @pytest.mark.parametrize(("loss", "message"), LOSSES)
+    def test_hidden_entry_stops_without_taking_the_next_key(self, loss, message):
+        backend = FakeTerminalBackend(keys=["c", "a", loss, "t", "ENTER"])
+
+        with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(backend) as terminal:
+            terminal.read_hidden_line("Celestial body: ")
+
+        assert str(raised.value) == message
+        assert list(backend.keys) == ["ENTER"]
+        assert backend.screen == "Celestial body: "
+        assert backend.normal_screen == ""
+
+    @pytest.mark.parametrize(("loss", "message"), LOSSES)
+    def test_visible_entry_stops_without_echoing_the_next_key(self, loss, message):
+        backend = FakeTerminalBackend(keys=["2", "0", loss, "2", "6", "ENTER"])
+
+        with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(backend) as terminal:
+            terminal.read_visible_line("Epoch: ")
+
+        assert str(raised.value) == message
+        assert list(backend.keys) == ["6", "ENTER"]
+        assert backend.screen == "Epoch: 20"
+        assert backend.normal_screen == ""
+
+    @pytest.mark.parametrize(("loss", "message"), LOSSES)
+    def test_waiting_at_the_results_stops_on_the_next_key(self, loss, message):
+        backend = FakeTerminalBackend(keys=[loss, "ENTER", "y"])
+
+        with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(backend) as terminal:
+            terminal.wait_for_enter()
+
+        assert str(raised.value) == message
+        assert list(backend.keys) == ["y"]
+        assert backend.normal_screen == ""
+
+    @pytest.mark.parametrize(
+        "show",
+        [
+            pytest.param(lambda terminal: terminal.write("Phase 24"), id="write"),
+            pytest.param(lambda terminal: terminal.write_line("Phase 24"), id="write_line"),
+            pytest.param(lambda terminal: terminal.clear_screen(), id="clear_screen"),
+            pytest.param(lambda terminal: terminal.read_hidden_line("Celestial body: "), id="read_hidden_line"),
+            pytest.param(lambda terminal: terminal.read_visible_line("Epoch: "), id="read_visible_line"),
+            pytest.param(lambda terminal: terminal.wait_for_enter(), id="wait_for_enter"),
+        ],
+    )
+    @pytest.mark.parametrize(("loss", "message"), LOSSES)
+    def test_nothing_is_shown_or_read_once_a_protection_is_gone(self, show, loss, message):
+        backend = FakeTerminalBackend(keys=keystrokes("c"))
+
+        with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(backend) as terminal:
+            backend.lose(loss)
+            show(terminal)
+
+        assert str(raised.value) == message
+        assert backend.screen + backend.normal_screen == ""
+        assert backend.erasures == 0
+        assert list(backend.keys) == keystrokes("c")
+
+    def test_losing_both_protections_reports_hidden_input(self):
+        backend = FakeTerminalBackend()
+
+        with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(backend) as terminal:
+            backend.on_alternate_screen = backend.input_hidden = False
+            terminal.write("Phase 24")
+
+        assert str(raised.value) == HIDDEN_INPUT_LOST_MESSAGE
+
+    @pytest.mark.parametrize(("loss", "message"), LOSSES)
+    def test_session_accepts_nothing_after_the_loss(self, loss, message):
+        backend = FakeTerminalBackend(keys=[loss, "ENTER", *keystrokes("c")])
+
+        with ProtectedTerminal(backend) as terminal:
+            with pytest.raises(ProtectionLostError):
+                terminal.wait_for_enter()
+            backend.on_alternate_screen = backend.input_hidden = True
+            with pytest.raises(RuntimeError):
+                terminal.read_hidden_line("Celestial body: ")
+
+        assert list(backend.keys) == keystrokes("c")
+        assert backend.screen == "Press Enter to exit"
+
+    @pytest.mark.parametrize(("loss", "message"), LOSSES)
+    def test_leaving_after_a_loss_restores_the_terminal(self, loss, message):
+        backend = FakeTerminalBackend(keys=[loss, "ENTER"])
+
+        with pytest.raises(ProtectionLostError), ProtectedTerminal(backend) as terminal:
+            terminal.wait_for_enter()
+
+        assert backend.requests == ["enter", "hide", "restore", "leave"]
+        assert not backend.input_hidden
+        assert not backend.on_alternate_screen
+
+    @pytest.mark.parametrize(("loss", "message"), LOSSES)
+    def test_reading_never_starts_after_a_loss(self, loss, message):
+        backend = FakeTerminalBackend(keys=["c", loss, "a", "t", "ENTER"])
+
+        with pytest.raises(ProtectionLostError), ProtectedTerminal(backend) as terminal:
+            terminal.read_hidden_line("Gravitational constant: ")
+
+        assert backend.unprotected_reads == 0
+
+
 class TestWindowsConsole:
     def test_confirmed_switch_shows_the_alternate_buffer(self):
         console = FakeKernel32()
@@ -484,6 +594,94 @@ class TestWindowsReadKey:
         backend.enable_hidden_input()
 
         assert backend.read_key() == "EOF"
+
+
+class TestWindowsConsoleDuringTheObservation:
+    def test_shown_alternate_buffer_is_confirmed_again(self):
+        console = FakeKernel32()
+        backend = _hidden_console(console)
+
+        confirmed = backend.confirm_alternate_screen()
+
+        assert confirmed
+        assert console.open_handles == {console.active}
+
+    @pytest.mark.parametrize("original_cursor", [(0, 0), (1, 0), (4, 2)])
+    def test_original_buffer_shown_again_is_not_confirmed(self, original_cursor):
+        console = FakeKernel32(original_cursor=original_cursor)
+        backend = _hidden_console(console)
+        console.show_original_buffer()
+
+        confirmed = backend.confirm_alternate_screen()
+
+        assert not confirmed
+
+    @pytest.mark.parametrize("original_cursor", [(0, 0), (1, 0), (4, 2)])
+    def test_another_programs_buffer_is_not_confirmed(self, original_cursor):
+        console = FakeKernel32(original_cursor=original_cursor)
+        backend = _hidden_console(console)
+        console.show_another_buffer()
+
+        confirmed = backend.confirm_alternate_screen()
+
+        assert not confirmed
+
+    def test_console_that_no_longer_describes_the_buffer_is_not_confirmed(self):
+        console = FakeKernel32()
+        backend = _hidden_console(console)
+        console.describes_buffers = False
+
+        confirmed = backend.confirm_alternate_screen()
+
+        assert not confirmed
+
+    def test_cursor_stays_where_the_observation_left_it(self):
+        console = FakeKernel32()
+        backend = _hidden_console(console)
+        console.buffers[console.active].cursor = (7, 3)
+
+        backend.confirm_alternate_screen()
+
+        assert console.shown_buffer.cursor == (7, 3)
+
+    def test_nothing_is_confirmed_without_a_switch(self):
+        assert not WindowsTerminalBackend(FakeKernel32()).confirm_alternate_screen()
+
+    def test_nothing_is_confirmed_after_leaving(self):
+        console = FakeKernel32()
+        backend = _hidden_console(console)
+        backend.leave_alternate_screen()
+
+        confirmed = backend.confirm_alternate_screen()
+
+        assert not confirmed
+
+    def test_hidden_input_is_confirmed_again(self):
+        assert _hidden_console(FakeKernel32()).confirm_hidden_input()
+
+    def test_echo_turned_back_on_is_not_confirmed(self):
+        console = FakeKernel32()
+        backend = _hidden_console(console)
+        console.turn_echo_on()
+
+        confirmed = backend.confirm_hidden_input()
+
+        assert not confirmed
+
+    def test_unreadable_input_mode_is_not_confirmed(self):
+        console = FakeKernel32()
+        backend = _hidden_console(console)
+        console.reads_input_mode = False
+
+        confirmed = backend.confirm_hidden_input()
+
+        assert not confirmed
+
+    def test_redirected_input_is_not_confirmed(self):
+        backend = WindowsTerminalBackend(FakeKernel32(console_input=False))
+        backend.enable_hidden_input()
+
+        assert not backend.confirm_hidden_input()
 
 
 class TestWindowsWrite:

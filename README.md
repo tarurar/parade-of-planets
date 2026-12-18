@@ -52,6 +52,17 @@ Alternate screen required. Run this command in a terminal that supports it.
 Hidden input required. Run this command in a terminal that can hide input.
 ```
 
+The command checks both protections again before showing anything and
+after each key. If either has stopped working, for example after
+`stty echo` in another shell or a terminal reset, it accepts nothing
+more, restores the previous screen without repeating any entry or result
+and exits with one of these messages:
+
+```text
+Alternate screen lost during observation. Session stopped.
+Hidden input lost during observation. Session stopped.
+```
+
 The examples below use the fictional gravitational constant
 `café under stars`. Never pass a gravitational constant, a celestial body
 or a constellation on the command line, in an environment variable or

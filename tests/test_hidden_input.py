@@ -126,7 +126,7 @@ class TestPosixTerminal:
 
         assert status == 130
         assert capsys.readouterr().err == OBSERVATION_CANCELLED
-        assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert terminal.alternate_screen_requests == [ENTER, QUERY, QUERY, LEAVE]
         assert terminal.alternate_screen == FIRST_PROMPT
         assert terminal.normal_screen == SHELL
         assert not terminal.on_alternate_screen

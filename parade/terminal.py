@@ -27,7 +27,12 @@ from ctypes import wintypes
 from types import TracebackType
 from typing import Any, Protocol, Self, cast
 
-from parade.errors import AlternateScreenRequiredError, HiddenInputRequiredError
+from parade.errors import (
+    AlternateScreenRequiredError,
+    HiddenInputRequiredError,
+    ProtectionLostError,
+    TerminalProtection,
+)
 
 if sys.platform != "win32":
     import termios
@@ -101,6 +106,7 @@ _CONSOLE_TEXTMODE_BUFFER = 1
 _OPEN_EXISTING = 3
 _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 _ACTIVE_SCREEN_BUFFER = "CONOUT$"
+_CURSOR_MARKERS = ((1, 0), (0, 0))
 
 
 class TerminalBackend(Protocol):
@@ -110,12 +116,20 @@ class TerminalBackend(Protocol):
         """Switch to the alternate screen and report whether the terminal confirms it is active."""
         ...
 
+    def confirm_alternate_screen(self) -> bool:
+        """Report whether the terminal confirms the alternate screen is still active, keeping any typed keys."""
+        ...
+
     def leave_alternate_screen(self) -> None:
         """Return to the previous screen, even after a failed or unconfirmed switch."""
         ...
 
     def enable_hidden_input(self) -> bool:
         """Turn off echo and report whether the terminal confirms that typing stays hidden."""
+        ...
+
+    def confirm_hidden_input(self) -> bool:
+        """Report whether the terminal confirms that typing still stays hidden."""
         ...
 
     def restore_input(self) -> None:
@@ -150,6 +164,11 @@ class ProtectedTerminal:
     read or shown before both protections hold or after leaving. A hidden
     entry shows nothing of what is typed. A visible entry shows the typed
     characters, never a control or navigation key.
+
+    A protection can stop working during the session, so both are confirmed
+    again before anything is shown and after each key arrives, before the
+    key is used. Once either is lost the session stops for good: nothing
+    more is read or shown, not even on the normal screen.
     """
 
     def __init__(self, backend: TerminalBackend) -> None:
@@ -176,7 +195,7 @@ class ProtectedTerminal:
 
     def write(self, text: str) -> None:
         """Show text on the alternate screen."""
-        self._require_active()
+        self.verify_protections()
         self._backend.write(text)
 
     def write_line(self, text: str = "") -> None:
@@ -185,7 +204,7 @@ class ProtectedTerminal:
 
     def clear_screen(self) -> None:
         """Erase the alternate screen."""
-        self._require_active()
+        self.verify_protections()
         self._backend.clear_screen()
 
     def terminal_size(self) -> tuple[int, int]:
@@ -208,6 +227,22 @@ class ProtectedTerminal:
         while self._read_key() != ENTER:
             pass
 
+    def verify_protections(self) -> None:
+        """Stop the session for good unless the alternate screen and hidden input both still hold."""
+        self._require_active()
+        lost = self._lost_protection()
+        if lost is not None:
+            self._active = False
+            raise ProtectionLostError(lost)
+
+    def _lost_protection(self) -> TerminalProtection | None:
+        """Hidden input is confirmed first: a terminal answers the alternate screen query as if typing."""
+        if not self._backend.confirm_hidden_input():
+            return "hidden_input"
+        if not self._backend.confirm_alternate_screen():
+            return "alternate_screen"
+        return None
+
     def _read_line(self, *, echo: bool) -> str:
         characters: list[str] = []
         while (key := self._read_key()) != ENTER:
@@ -224,6 +259,7 @@ class ProtectedTerminal:
             raise KeyboardInterrupt
         if key == EOF:
             raise EOFError
+        self.verify_protections()  # either protection may have gone while waiting for the key
         return key
 
     def _require_active(self) -> None:
@@ -273,6 +309,11 @@ class PosixTerminalBackend:
     Hidden input counts only when the input settings, read back after turning
     echo off, show neither echo nor newline echo. Redirected input never counts.
     Hidden input also turns line buffering off, so keys arrive one at a time.
+
+    During the observation the same query confirms the alternate screen
+    again. Hidden input must still hold, so the reply arrives at once and
+    unechoed, and the input settings stay untouched. Keys the observer types
+    before or after the reply stay queued, in order, for ``read_key``.
     """
 
     def __init__(self, input_fd: int = 0, output_fd: int = 1, *, reply_timeout: float = _REPLY_TIMEOUT) -> None:
@@ -282,6 +323,7 @@ class PosixTerminalBackend:
         self._switched = False
         self._original_input: list[Any] | None = None
         self._unread: bytes | None = None
+        self._typed_ahead = b""
 
     def enter_alternate_screen(self) -> bool:
         if not (os.isatty(self._input_fd) and os.isatty(self._output_fd)):
@@ -289,6 +331,15 @@ class PosixTerminalBackend:
         self._switched = True
         _write_all(self._output_fd, _ENTER_ALTERNATE_SCREEN)
         return self._alternate_screen_active()
+
+    def confirm_alternate_screen(self) -> bool:
+        if not self._switched:
+            return False
+        try:
+            _write_all(self._output_fd, _QUERY_ALTERNATE_SCREEN)
+            return self._read_report() in _ALTERNATE_SCREEN_ACTIVE
+        except OSError:
+            return False
 
     def leave_alternate_screen(self) -> None:
         if self._switched:
@@ -307,6 +358,12 @@ class PosixTerminalBackend:
             with contextlib.suppress(termios.error):
                 self.restore_input()
         return hidden
+
+    def confirm_hidden_input(self) -> bool:
+        try:
+            return _echo_off(termios.tcgetattr(self._input_fd))
+        except termios.error:  # also redirected input, which has no terminal settings
+            return False
 
     def restore_input(self) -> None:
         if self._original_input is not None:
@@ -369,6 +426,9 @@ class PosixTerminalBackend:
         if self._unread is not None:
             byte, self._unread = self._unread, None
             return byte
+        if self._typed_ahead:
+            byte, self._typed_ahead = self._typed_ahead[:1], self._typed_ahead[1:]
+            return byte
         if timeout is not None and not select.select([self._input_fd], [], [], timeout)[0]:
             return None
         return os.read(self._input_fd, 1)
@@ -395,15 +455,21 @@ class PosixTerminalBackend:
         return report in _ALTERNATE_SCREEN_ACTIVE
 
     def _read_report(self) -> int | None:
+        """The terminal's answer to the query, if it comes in time. Every other byte received is a typed key."""
         deadline = time.monotonic() + self._reply_timeout
         received = b""
-        while (remaining := deadline - time.monotonic()) > 0:
-            readable, _, _ = select.select([self._input_fd], [], [], remaining)
-            if readable:
-                received += os.read(self._input_fd, _READ_SIZE)
+        answer = None
+        while answer is None and (remaining := deadline - time.monotonic()) > 0:
+            if select.select([self._input_fd], [], [], remaining)[0]:
+                chunk = os.read(self._input_fd, _READ_SIZE)
+                if not chunk:
+                    break  # the terminal hung up
+                received += chunk
             if report := _ALTERNATE_SCREEN_REPORT.search(received):
-                return int(report.group(1))
-        return None
+                answer = int(report.group(1))
+                received = received[: report.start()] + received[report.end() :]
+        self._typed_ahead += received
+        return answer
 
 
 def _reply_settings(settings: list[Any]) -> list[Any]:
@@ -519,8 +585,10 @@ class WindowsTerminalBackend:
     """A Windows console, whose alternate screen is a second console screen buffer.
 
     The console confirms the switch only if the buffer it actually shows,
-    opened afresh as ``CONOUT$``, carries a cursor mark set on the new buffer
-    and absent from the original one.
+    opened afresh as ``CONOUT$``, follows the new buffer's cursor to two
+    different cells, which neither the original buffer nor any other can do.
+    During the observation the same check confirms the alternate screen
+    again, and the cursor then returns to where the observation left it.
 
     Hidden input counts only when the console input mode, read back after
     turning echo off, shows no echo. Redirected input has no console mode.
@@ -552,6 +620,9 @@ class WindowsTerminalBackend:
         self._original, self._alternate = original, alternate
         return bool(self._kernel32.SetConsoleActiveScreenBuffer(alternate)) and self._alternate_screen_active()
 
+    def confirm_alternate_screen(self) -> bool:
+        return self._alternate is not None and self._alternate_screen_active()
+
     def leave_alternate_screen(self) -> None:
         if self._alternate is None:
             return
@@ -569,6 +640,9 @@ class WindowsTerminalBackend:
         if not hidden:
             self.restore_input()
         return hidden
+
+    def confirm_hidden_input(self) -> bool:
+        return self._echo_off()
 
     def restore_input(self) -> None:
         if self._original_input_mode is not None:
@@ -649,12 +723,19 @@ class WindowsTerminalBackend:
         return mode.value
 
     def _alternate_screen_active(self) -> bool:
-        marker = Coord(1, 0) if self._cursor(self._original) == (0, 0) else Coord(0, 0)
-        if not self._kernel32.SetConsoleCursorPosition(self._alternate, marker):
+        position = self._cursor(self._alternate)
+        if position is None:
             return False
-        shown = self._shown_cursor()
-        self._kernel32.SetConsoleCursorPosition(self._alternate, Coord(0, 0))
-        return shown == (marker.X, marker.Y)
+        try:
+            return all(self._shown_cursor_follows(*marker) for marker in _CURSOR_MARKERS)
+        finally:
+            self._kernel32.SetConsoleCursorPosition(self._alternate, Coord(*position))
+
+    def _shown_cursor_follows(self, x: int, y: int) -> bool:
+        """Move the alternate buffer's cursor and report whether the buffer the console shows moved with it."""
+        if not self._kernel32.SetConsoleCursorPosition(self._alternate, Coord(x, y)):
+            return False
+        return self._shown_cursor() == (x, y)
 
     def _shown_cursor(self) -> tuple[int, int] | None:
         shown = self._kernel32.CreateFileW(

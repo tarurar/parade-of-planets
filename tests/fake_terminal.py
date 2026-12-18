@@ -5,6 +5,10 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterable, Mapping
 
+# Events among the keys: the protection stops working while the observatory waits for the next key.
+ALTERNATE_SCREEN_LOST = "ALTERNATE_SCREEN_LOST"
+HIDDEN_INPUT_LOST = "HIDDEN_INPUT_LOST"
+
 
 def keystrokes(*lines: str) -> list[str]:
     """The keys an observer presses to type each line and then Enter."""
@@ -18,7 +22,9 @@ class FakeTerminalBackend:
     to the exception the terminal raises while serving it.
 
     ``keys`` are what the observer presses, in order; once they run out the
-    terminal reports the end of input. ``screen`` collects everything written
+    terminal reports the end of input. ``ALTERNATE_SCREEN_LOST`` or
+    ``HIDDEN_INPUT_LOST`` among them makes that protection stop working
+    during the wait for the key after it. ``screen`` collects everything written
     while the alternate screen is shown, erased or not, and ``normal_screen``
     everything written while it is not.
     """
@@ -65,9 +71,17 @@ class FakeTerminalBackend:
         self._fail("leave")
         self.on_alternate_screen = False
 
+    def confirm_alternate_screen(self) -> bool:
+        return self.on_alternate_screen
+
+    def confirm_hidden_input(self) -> bool:
+        return self.input_hidden
+
     def read_key(self) -> str:
         if not (self.on_alternate_screen and self.input_hidden):
             self.unprotected_reads += 1
+        while self.keys and self.keys[0] in (ALTERNATE_SCREEN_LOST, HIDDEN_INPUT_LOST):
+            self.lose(self.keys.popleft())
         return self.keys.popleft() if self.keys else "EOF"
 
     def write(self, text: str) -> None:
@@ -81,6 +95,13 @@ class FakeTerminalBackend:
 
     def terminal_size(self) -> tuple[int, int]:
         return 80, 24
+
+    def lose(self, protection: str) -> None:
+        """Stop ``ALTERNATE_SCREEN_LOST`` or ``HIDDEN_INPUT_LOST`` from working, as another program might."""
+        if protection == ALTERNATE_SCREEN_LOST:
+            self.on_alternate_screen = False
+        else:
+            self.input_hidden = False
 
     def _fail(self, request: str) -> None:
         if request in self.failures:

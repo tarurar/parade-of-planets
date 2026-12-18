@@ -145,11 +145,15 @@ def show_observation_results(terminal: ProtectedTerminal, rows: Sequence[str]) -
 
 
 def _ask[T](terminal: ProtectedTerminal, prompt: str, parse: Callable[[str], T], *, hidden: bool = False) -> T:
-    """Ask until ``parse`` accepts the entry. Each rejection shows its own safe message, never the entry."""
+    """Ask until ``parse`` accepts the entry. Each rejection shows its own safe message, never the entry.
+
+    Only the entry is corrected: a terminal that can no longer protect it stops the observation.
+    """
     read = terminal.read_hidden_line if hidden else terminal.read_visible_line
     while True:
+        entry = read(prompt)
         try:
-            return parse(read(prompt))
+            return parse(entry)
         except ParadeError as rejection:
             terminal.write_line(str(rejection))
 
