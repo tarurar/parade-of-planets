@@ -1,12 +1,18 @@
 import pytest
+from argon2.exceptions import HashingError
 
+from parade import model02
 from parade.model02 import (
+    InsufficientMemoryError,
     InvalidCycleError,
     InvalidEpochError,
     InvalidOrbitalModelError,
     InvalidPhaseError,
     available_phases,
+    cycle_body_order,
     days_in_cycle,
+    derive_epoch_key,
+    pair_cycle,
     parse_orbital_model,
     silent_phases,
     validate_cycle,
@@ -358,3 +364,143 @@ class TestValidatePhase:
     def test_checks_cycle_before_phase(self):
         with pytest.raises(InvalidCycleError):
             validate_phase(99, 2026, 13)
+
+
+CATALOG = "abcdefghijklmnopqrstuvwxyz "
+
+# `café under stars` in NFC and UTF-8, from the reference entries for model 02.
+CAFE_UNDER_STARS = bytes.fromhex("63 61 66 C3 A9 20 75 6E 64 65 72 20 73 74 61 72 73")
+
+# Epoch result for `café under stars` in 2026, from the reference argon2 command-line tool:
+#   printf '%s' 'café under stars' | argon2 parade/02/y/2026 -id -t 1 -k 2097152 -p 4 -l 32 -v 13 -r
+CAFE_UNDER_STARS_2026 = bytes.fromhex("10c59c0da91774b636164253553344f11f56ea1a7290ae7ec61891097a87c484")
+
+JANUARY_2026_AVAILABLE = set(range(1, 32)) - {5, 12, 21, 22}
+
+
+@pytest.fixture
+def argon2_calls(monkeypatch):
+    calls = []
+
+    def record(**kwargs):
+        calls.append(kwargs)
+        return bytes(32)
+
+    monkeypatch.setattr(model02, "hash_secret_raw", record)
+    return calls
+
+
+def _fail_argon2_with(monkeypatch, error):
+    calls = []
+
+    def fail(**kwargs):
+        calls.append(kwargs)
+        raise error
+
+    monkeypatch.setattr(model02, "hash_secret_raw", fail)
+    return calls
+
+
+class TestDeriveEpochKey:
+    def test_matches_the_reference_argon2id_result(self):
+        epoch_key = derive_epoch_key(CAFE_UNDER_STARS, 2026)
+
+        assert epoch_key == CAFE_UNDER_STARS_2026
+
+    def test_rejects_unsupported_model_before_the_calculation(self, argon2_calls):
+        with pytest.raises(InvalidOrbitalModelError):
+            derive_epoch_key(CAFE_UNDER_STARS, 2026, orbital_model="03")
+
+        assert argon2_calls == []
+
+    @pytest.mark.parametrize("epoch", [0, 10000])
+    def test_rejects_epoch_outside_range_before_the_calculation(self, argon2_calls, epoch):
+        with pytest.raises(InvalidEpochError):
+            derive_epoch_key(CAFE_UNDER_STARS, epoch)
+
+        assert argon2_calls == []
+
+    @pytest.mark.parametrize("error", [HashingError("Memory allocation error"), MemoryError()])
+    def test_reports_insufficient_memory(self, monkeypatch, error):
+        _fail_argon2_with(monkeypatch, error)
+
+        with pytest.raises(InsufficientMemoryError) as excinfo:
+            derive_epoch_key(CAFE_UNDER_STARS, 2026)
+
+        assert str(excinfo.value) == "Insufficient memory for orbital model 02 (requires 2 GiB)."
+
+    def test_insufficient_memory_is_a_memory_error(self, monkeypatch):
+        _fail_argon2_with(monkeypatch, HashingError("Memory allocation error"))
+
+        with pytest.raises(MemoryError):
+            derive_epoch_key(CAFE_UNDER_STARS, 2026)
+
+    def test_never_retries_with_a_smaller_profile(self, monkeypatch):
+        calls = _fail_argon2_with(monkeypatch, HashingError("Memory allocation error"))
+
+        with pytest.raises(InsufficientMemoryError):
+            derive_epoch_key(CAFE_UNDER_STARS, 2026)
+
+        assert [call["memory_cost"] for call in calls] == [2_097_152]
+
+    def test_passes_other_calculation_failures_through(self, monkeypatch):
+        _fail_argon2_with(monkeypatch, HashingError("Threading failure"))
+
+        with pytest.raises(HashingError) as excinfo:
+            derive_epoch_key(CAFE_UNDER_STARS, 2026)
+
+        assert not isinstance(excinfo.value, InsufficientMemoryError)
+
+
+class TestCycleBodyOrder:
+    def test_orders_every_catalog_body_once(self):
+        order = cycle_body_order(CAFE_UNDER_STARS_2026, 2026, 1)
+
+        assert sorted(order) == sorted(CATALOG)
+
+    @pytest.mark.parametrize("model", ["2", "02", 2])
+    def test_january_2026_reference_positions(self, model):
+        order = cycle_body_order(CAFE_UNDER_STARS_2026, 2026, 1, orbital_model=model)
+
+        assert (order[0], order[19], order[26]) == (" ", "c", "u")
+
+    def test_rejects_unsupported_model(self):
+        with pytest.raises(InvalidOrbitalModelError):
+            cycle_body_order(CAFE_UNDER_STARS_2026, 2026, 1, orbital_model="03")
+
+    def test_rejects_epoch_outside_range(self):
+        with pytest.raises(InvalidEpochError):
+            cycle_body_order(CAFE_UNDER_STARS_2026, 10000, 1)
+
+    def test_rejects_cycle_outside_range(self):
+        with pytest.raises(InvalidCycleError):
+            cycle_body_order(CAFE_UNDER_STARS_2026, 2026, 13)
+
+
+class TestPairCycle:
+    @pytest.mark.parametrize(("phase", "body"), [(1, " "), (24, "c"), (31, "u")])
+    def test_january_2026_reference_days(self, phase, body):
+        _, day_to_body = pair_cycle(CAFE_UNDER_STARS_2026, 2026, 1)
+
+        assert day_to_body[phase] == body
+
+    @pytest.mark.parametrize(("cycle", "body", "phase"), [(1, "c", 24), (2, "a", 9), (3, "t", 9)])
+    def test_reference_chart_cat_in_2026(self, cycle, body, phase):
+        body_to_day, _ = pair_cycle(CAFE_UNDER_STARS_2026, 2026, cycle)
+
+        assert body_to_day[body] == phase
+
+    def test_pairs_every_available_day_with_one_catalog_body(self):
+        _, day_to_body = pair_cycle(CAFE_UNDER_STARS_2026, 2026, 1)
+
+        assert set(day_to_body) == JANUARY_2026_AVAILABLE
+        assert sorted(day_to_body.values()) == sorted(CATALOG)
+
+    def test_uses_the_same_pairs_in_both_directions(self):
+        body_to_day, day_to_body = pair_cycle(CAFE_UNDER_STARS_2026, 2026, 1)
+
+        assert {day: body for body, day in body_to_day.items()} == day_to_body
+
+    def test_rejects_unsupported_model(self):
+        with pytest.raises(InvalidOrbitalModelError):
+            pair_cycle(CAFE_UNDER_STARS_2026, 2026, 1, orbital_model="1")
