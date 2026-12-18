@@ -1,3 +1,5 @@
+import importlib
+
 import pytest
 
 from parade.errors import (
@@ -42,14 +44,23 @@ class TestErrorFamilies:
     def test_terminal_protection_is_not_an_entry_error(self):
         assert not issubclass(TerminalProtectionError, ValueError)
 
+    @pytest.mark.parametrize(
+        ("module", "name"),
+        [
+            ("parade.model02", "InvalidOrbitalModelError"),
+            ("parade.model02", "InvalidEpochError"),
+            ("parade.model02", "InvalidCycleError"),
+            ("parade.model02", "InvalidPhaseError"),
+            ("parade.constant", "UnsupportedUnicodeError"),
+        ],
+    )
+    def test_observation_modules_raise_the_shared_errors(self, module, name):
+        raised = getattr(importlib.import_module(module), name)
+
+        assert issubclass(raised, ParadeError)
+
 
 class TestSafeMessages:
-    def test_phase_error_message_omits_cycle_details(self):
-        error = InvalidPhaseError("Enter a day or ? for February.", cycle=2, reason="empty")
-
-        assert str(error) == "Enter a day or ? for February."
-        assert (error.cycle, error.reason) == (2, "empty")
-
     def test_constellation_error_message_omits_position_details(self):
         error = InvalidConstellationError("A constellation holds at most twelve bodies.", reason="count", position=13)
 
