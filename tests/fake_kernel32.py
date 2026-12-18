@@ -1,20 +1,27 @@
 """A Windows console emulated behind the kernel32 functions the observatory calls.
 
-Handles are plain integers. Each one names a screen buffer; the console
-shows exactly one buffer at a time. Constructor flags reproduce consoles
-whose standard output is redirected, that cannot create a buffer, that
-refuse the switch or a cursor move, or that report success without
-showing the new buffer.
+Handles are plain integers. Each one names a screen buffer or the console
+input; the console shows exactly one buffer at a time. Constructor flags
+reproduce consoles whose standard output is redirected, that cannot create
+a buffer, that refuse the switch or a cursor move, or that report success
+without showing the new buffer. Further flags reproduce redirected standard
+input and consoles that cannot read or change the input mode, keep echoing
+after reporting success, or cannot report the mode once echo is off.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+STD_INPUT_HANDLE = -10
 STD_OUTPUT_HANDLE = -11
 INVALID_HANDLE_VALUE = 2**64 - 1
+ENABLE_ECHO_INPUT = 0x0004
+DEFAULT_INPUT_MODE = 0x01F7  # processed, line and echo input, mouse, insert, quick edit, extended flags, auto position
 _REDIRECTED_OUTPUT = 7
+_REDIRECTED_INPUT = 8
 _ORIGINAL = 11
+_CONSOLE_INPUT = 12
 
 
 @dataclass
@@ -34,6 +41,12 @@ class FakeKernel32:
     positions_cursor: bool = True
     opens_active_buffer: bool = True
     original_cursor: tuple[int, int] = (4, 2)
+    console_input: bool = True
+    reads_input_mode: bool = True
+    sets_input_mode: bool = True
+    disables_echo: bool = True
+    reports_hidden_input: bool = True
+    input_mode: int = DEFAULT_INPUT_MODE
     buffers: dict[int, ScreenBuffer] = field(default_factory=dict)
     aliases: dict[int, int] = field(default_factory=dict)
     closed: list[int] = field(default_factory=list)
@@ -52,8 +65,24 @@ class FakeKernel32:
         return {handle for handle in [*self.buffers, *self.aliases] if handle != _ORIGINAL} - set(self.closed)
 
     def GetStdHandle(self, std_handle: int) -> int:
+        if std_handle == STD_INPUT_HANDLE:
+            return _CONSOLE_INPUT if self.console_input else _REDIRECTED_INPUT
         assert std_handle == STD_OUTPUT_HANDLE
         return _ORIGINAL if self.console_output else _REDIRECTED_OUTPUT
+
+    def GetConsoleMode(self, handle: int, mode) -> int:
+        echo_off = not self.input_mode & ENABLE_ECHO_INPUT
+        if handle != _CONSOLE_INPUT or not self.reads_input_mode or (echo_off and not self.reports_hidden_input):
+            return 0
+        mode.contents.value = self.input_mode
+        return 1
+
+    def SetConsoleMode(self, handle: int, mode: int) -> int:
+        if handle != _CONSOLE_INPUT or not self.sets_input_mode:
+            return 0
+        kept_echo = 0 if self.disables_echo else self.input_mode & ENABLE_ECHO_INPUT
+        self.input_mode = mode | kept_echo
+        return 1
 
     def GetConsoleScreenBufferInfo(self, handle: int, info) -> int:
         buffer = self._buffer(handle)

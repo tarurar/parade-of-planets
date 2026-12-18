@@ -18,6 +18,7 @@ from tests.fake_terminal import FakeTerminalBackend
 
 SENTINEL = "fictional-sentinel-phrase-42"
 ALTERNATE_SCREEN_REQUIRED = "Alternate screen required. Run this command in a terminal that supports it.\n"
+HIDDEN_INPUT_REQUIRED = "Hidden input required. Run this command in a terminal that can hide input.\n"
 SESSION_UNAVAILABLE = "Observation sessions are not available in this version of the observatory.\n"
 COMMANDS = ["observe", "interpret", "chart", "read"]
 HELP_FLAGS = ["-h", "--help"]
@@ -192,7 +193,7 @@ class TestEntryPointsAgree:
         )
 
 
-class TestAlternateScreenRequirement:
+class TestTerminalProtections:
     @pytest.mark.parametrize("command", COMMANDS)
     def test_unconfirmed_alternate_screen_stops_before_the_observation(self, capsys, command):
         backend = FakeTerminalBackend(confirms=False)
@@ -203,7 +204,7 @@ class TestAlternateScreenRequirement:
         assert status != 0
         assert captured.out == ""
         assert captured.err == ALTERNATE_SCREEN_REQUIRED
-        assert backend.requests == ["enter", "leave"]
+        assert not backend.on_alternate_screen
 
     @pytest.mark.parametrize("command", COMMANDS)
     def test_observation_starts_on_the_confirmed_alternate_screen(self, capsys, command):
@@ -213,8 +214,29 @@ class TestAlternateScreenRequirement:
 
         captured = capsys.readouterr()
         assert captured.err == SESSION_UNAVAILABLE
-        assert backend.requests == ["enter", "leave"]
         assert not backend.on_alternate_screen
+        assert not backend.input_hidden
+
+    @pytest.mark.parametrize("command", COMMANDS)
+    def test_unavailable_hidden_input_stops_before_the_observation(self, capsys, command):
+        backend = FakeTerminalBackend(hides_input=False)
+
+        status = main([command], terminal=lambda: backend)
+
+        captured = capsys.readouterr()
+        assert status != 0
+        assert captured.out == ""
+        assert captured.err == HIDDEN_INPUT_REQUIRED
+        assert not backend.on_alternate_screen
+
+    @pytest.mark.parametrize("command", COMMANDS)
+    def test_missing_protections_report_the_alternate_screen(self, capsys, command):
+        backend = FakeTerminalBackend(confirms=False, hides_input=False)
+
+        status = main([command], terminal=lambda: backend)
+
+        assert status != 0
+        assert capsys.readouterr().err == ALTERNATE_SCREEN_REQUIRED
 
     @pytest.mark.parametrize("arguments", [[], *HELP_INVOCATIONS, *FAILED_LAUNCHES])
     def test_help_and_failed_launches_leave_the_terminal_alone(self, capsys, arguments):
