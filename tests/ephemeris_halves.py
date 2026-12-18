@@ -58,7 +58,7 @@ def half_of(page: Page, half: str) -> Half:
 
 
 def assert_heading(page: Page, half: str, epoch: str) -> None:
-    """The half shows the arc on the left, its epoch in the center and the model label in black on the right."""
+    """The half shows the arc flush left, its epoch centered and the model label flush right, all in black."""
     block = half_of(page, half)
     year = block.only(r"\d{4}")
     label = block.only(re.escape(MODEL_LABEL))
@@ -70,7 +70,7 @@ def assert_heading(page: Page, half: str, epoch: str) -> None:
     assert abs(year.center - page.width / 2) < 0.5
     assert max(x for x, _ in arc_points) < min(block.month_label("Feb").x, year.x)
     assert label.x > max(year.right, block.month_label("Apr").x)
-    assert label.right <= page.width
+    assert page.width - label.right == pytest.approx(min(x for x, _ in arc_points), abs=0.5)
     assert abs(label.y - year.y) < 0.5
     assert min(year.y, label.y, *(y for _, y in arc_points)) > months_top
     assert is_black(label.fill)
