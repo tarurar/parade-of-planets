@@ -114,6 +114,7 @@ class TestPrintEntryPoints:
         result = subprocess.run(
             [*command(), "--start", "9998", "--years", "2"],
             cwd=tmp_path,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
@@ -129,6 +130,7 @@ class TestPrintEntryPoints:
         result = subprocess.run(
             [*command(), "--start", "9999", "--years", "2"],
             cwd=tmp_path,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
@@ -146,6 +148,7 @@ class TestPrintEntryPoints:
         result = subprocess.run(
             [*command(), "--start", "9999", "--years", "2", "--output", str(output)],
             cwd=tmp_path,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
