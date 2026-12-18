@@ -50,7 +50,7 @@ class TestConfirmedAlternateScreen:
 
         status = cancel_at_first_prompt(_parade(command), terminal, cwd=tmp_path)
 
-        assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert terminal.alternate_screen_requests == [ENTER, QUERY, QUERY, LEAVE]
         assert not terminal.on_alternate_screen
         assert terminal.alternate_screen == OPENING[command] + FIRST_PROMPT
         assert terminal.normal_screen == SHELL + OBSERVATION_CANCELLED

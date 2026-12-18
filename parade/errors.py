@@ -10,10 +10,16 @@ from __future__ import annotations
 from typing import Literal
 
 PhaseRejection = Literal["impossible", "silent"]
+TerminalProtection = Literal["alternate_screen", "hidden_input"]
 
 _PHASE_REJECTION_MESSAGES: dict[PhaseRejection, str] = {
     "impossible": "Cycle {cycle} has no such day. Check the date on the ephemeris.",
     "silent": "Cycle {cycle} has a silent phase that represents no celestial body.",
+}
+
+_LOST_PROTECTION_MESSAGES: dict[TerminalProtection, str] = {
+    "alternate_screen": "Alternate screen lost during observation. Session stopped.",
+    "hidden_input": "Hidden input lost during observation. Session stopped.",
 }
 
 
@@ -93,3 +99,7 @@ class HiddenInputRequiredError(TerminalProtectionError):
 
 class ProtectionLostError(TerminalProtectionError):
     """A terminal protection stopped working during an observation."""
+
+    def __init__(self, protection: TerminalProtection) -> None:
+        super().__init__(_LOST_PROTECTION_MESSAGES[protection])
+        self.protection = protection

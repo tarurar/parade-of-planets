@@ -87,3 +87,16 @@ class TestSafeMessages:
         error = HiddenInputRequiredError()
 
         assert str(error) == "Hidden input required. Run this command in a terminal that can hide input."
+
+    @pytest.mark.parametrize(
+        ("protection", "message"),
+        [
+            ("alternate_screen", "Alternate screen lost during observation. Session stopped."),
+            ("hidden_input", "Hidden input lost during observation. Session stopped."),
+        ],
+    )
+    def test_lost_protection_error_names_the_protection(self, protection, message):
+        error = ProtectionLostError(protection)
+
+        assert str(error) == message
+        assert error.protection == protection

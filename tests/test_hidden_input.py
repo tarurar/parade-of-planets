@@ -127,7 +127,9 @@ class TestPosixTerminal:
 
         assert status == 130
         assert capsys.readouterr().err == OBSERVATION_CANCELLED
-        assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        # Each text shown confirms the alternate screen again: the reminder, if any, and the first prompt.
+        rechecks = [QUERY for shown in (OPENING[command], FIRST_PROMPT) if shown]
+        assert terminal.alternate_screen_requests == [ENTER, QUERY, *rechecks, LEAVE]
         assert terminal.alternate_screen == OPENING[command] + FIRST_PROMPT
         assert terminal.normal_screen == SHELL
         assert not terminal.on_alternate_screen

@@ -4,7 +4,8 @@
 tell the normal screen from the alternate screen and to answer the DECRQM
 query for mode 1049. Its ``alt_screen_mode`` reproduces terminals that
 switch and confirm, ignore the switch (xterm ``titeInhibit``), do not
-recognize the mode, or switch without answering the query.
+recognize the mode, or switch without answering the query. A terminal can
+also drop the alternate screen partway through a session.
 
 ``TerminalSession`` runs a command on a pseudo-terminal wired to a
 ``VirtualTerminal``. ``TerminalDevice`` serves a ``VirtualTerminal`` on a
@@ -78,6 +79,10 @@ class VirtualTerminal:
     def alternate_screen(self) -> str:
         """Everything written since the alternate screen was last entered, erased or not."""
         return self._screens[True].replace("\r\n", "\n")
+
+    def lose_alternate_screen(self) -> None:
+        """Show the normal screen again on the terminal's own initiative, as after a reset."""
+        self.on_alternate_screen = False
 
     def feed(self, output: bytes) -> bytes:
         """Display the program's output and return the terminal's replies."""
@@ -239,6 +244,14 @@ class TerminalSession:
         finally:
             os.close(device)
 
+    def change_input_settings(self, settings: list[Any]) -> None:
+        """Replace the pseudo-terminal's input settings from outside the command, as ``stty`` would."""
+        device = os.open(self._device_name, os.O_RDWR | os.O_NOCTTY)
+        try:
+            termios.tcsetattr(device, termios.TCSANOW, settings)
+        finally:
+            os.close(device)
+
     def wait_for(self, condition: Callable[[VirtualTerminal], bool], timeout: float = 10.0) -> None:
         """Keep displaying output until ``condition`` holds for the terminal."""
         deadline = time.monotonic() + timeout
@@ -299,9 +312,12 @@ class TerminalDevice:
         """Send keystrokes as the observer would type them, or raw bytes as a terminal might."""
         os.write(self._controller, keys.encode() if isinstance(keys, str) else keys)
 
-    def type_when_shown(self, prompt: str, keys: str | bytes, timeout: float = 10.0) -> threading.Thread:
+    def type_when_shown(
+        self, prompt: str, keys: str | bytes, timeout: float = 10.0, *, first: Callable[[], None] | None = None
+    ) -> threading.Thread:
         """Type ``keys`` from a background thread once the alternate screen ends with ``prompt``.
 
+        ``first`` runs just before typing, for whatever happens to the terminal while the prompt waits.
         The keys go out after ``timeout`` regardless, so the code under test never waits forever.
         """
 
@@ -309,6 +325,8 @@ class TerminalDevice:
             deadline = time.monotonic() + timeout
             while not self.terminal.alternate_screen.endswith(prompt) and time.monotonic() < deadline:
                 time.sleep(0.01)
+            if first is not None:
+                first()
             self.type(keys)
 
         thread = threading.Thread(target=observer, daemon=True)

@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from parade.errors import ProtectionLostError
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal
 from tests.faulty_termios import FaultyTermios
 from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalDevice, VirtualTerminal, pty, termios
@@ -17,6 +18,9 @@ QUICK_REPLY = 0.2
 PROMPT = "fictional prompt$ "
 ENTRY = "fictional-sentinel-phrase-42"
 FAULTS = ["refused", "ignored", "unreadable", "unconfirmed"]
+ACTIVE_REPORT = b"\x1b[?1049;1$y"
+ALTERNATE_SCREEN_LOST = "Alternate screen lost during observation. Session stopped."
+HIDDEN_INPUT_LOST = "Hidden input lost during observation. Session stopped."
 
 
 def _backend(device: TerminalDevice) -> PosixTerminalBackend:
@@ -89,6 +93,19 @@ class TestConfirmedSwitch:
         os.close(device)
         os.close(controller)
         assert confirmed
+
+
+def _answer_queries(controller: int, replies: list[bytes | None]) -> None:
+    """Answer each alternate screen query in turn; None hangs up instead of answering."""
+    received = b""
+    for reply in replies:
+        while b"$p" not in received:
+            received += os.read(controller, 1024)
+        received = received[received.index(b"$p") + 2 :]
+        if reply is None:
+            os.close(controller)
+            return
+        os.write(controller, reply)
 
 
 def _answer_in_pieces(controller: int, pieces: list[bytes]) -> None:
@@ -532,12 +549,21 @@ class TestWrite:
         assert size == (80, 24)
 
 
+def _end_input_once_shown(device: TerminalDevice, screen: str) -> None:
+    """End the input once the alternate screen ends with ``screen``, or after a while if it never does.
+
+    Should a key typed in advance go missing, the entry then fails instead of waiting forever.
+    """
+    device.type_when_shown(screen, "\x04", timeout=5.0)
+
+
 class TestProtectedEntry:
     def test_hidden_entry_arrives_whole_and_never_appears(self):
         terminal = VirtualTerminal("supported", normal_screen=PROMPT)
 
         with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
             device.type("dog\x15  café under starx\x7fs \r")
+            _end_input_once_shown(device, "Gravitational constant: \n")
             entry = protected.read_hidden_line("Gravitational constant: ")
 
         assert entry == "  café under stars "
@@ -549,6 +575,7 @@ class TestProtectedEntry:
 
         with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
             device.type("2026\x1b[A\r")
+            _end_input_once_shown(device, "Epoch: 2026\n")
             entry = protected.read_visible_line("Epoch: ")
 
         assert entry == "2026"
@@ -563,3 +590,225 @@ class TestProtectedEntry:
             size = protected.terminal_size()
 
         assert size == (100, 30)
+
+
+def _protected_backend(device: TerminalDevice) -> PosixTerminalBackend:
+    backend = _backend(device)
+    assert backend.enter_alternate_screen()
+    assert backend.enable_hidden_input()
+    return backend
+
+
+def _turn_on(fd: int, flag: int) -> None:
+    """Change a local mode flag from outside the observatory, as ``stty`` in another shell would."""
+    settings = termios.tcgetattr(fd)
+    settings[3] |= flag
+    termios.tcsetattr(fd, termios.TCSANOW, settings)
+
+
+def _keys_until_end(backend: PosixTerminalBackend) -> list[str]:
+    keys: list[str] = []
+    while (key := backend.read_key()) != "EOF":
+        keys.append(key)
+    return keys
+
+
+class TestAlternateScreenDuringTheObservation:
+    def test_active_alternate_screen_is_confirmed_again(self):
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            confirmed = _protected_backend(device).confirm_alternate_screen()
+
+        assert confirmed
+        assert terminal.alternate_screen_requests == [ENTER, QUERY, QUERY]
+
+    def test_alternate_screen_dropped_by_the_terminal_is_not_confirmed(self):
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            backend = _protected_backend(device)
+            terminal.lose_alternate_screen()
+            confirmed = backend.confirm_alternate_screen()
+
+        assert not confirmed
+
+    def test_terminal_that_stops_answering_is_not_confirmed(self):
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            backend = _protected_backend(device)
+            terminal.alt_screen_mode = "silent"
+            confirmed = backend.confirm_alternate_screen()
+
+        assert not confirmed
+
+    def test_nothing_is_confirmed_without_a_switch(self):
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            confirmed = _backend(device).confirm_alternate_screen()
+
+        assert not confirmed
+        assert terminal.alternate_screen_requests == []
+
+    def test_nothing_is_confirmed_after_leaving(self):
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            backend = _protected_backend(device)
+            backend.leave_alternate_screen()
+            confirmed = backend.confirm_alternate_screen()
+
+        assert not confirmed
+        assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+
+    def test_keys_typed_before_the_query_are_kept_in_order(self):
+        with TerminalDevice(VirtualTerminal("supported")) as device:
+            backend = _protected_backend(device)
+            device.type("2026\r")
+            confirmed = backend.confirm_alternate_screen()
+            device.type("\x04")
+            keys = _keys_until_end(backend)
+
+        assert confirmed
+        assert keys == ["2", "0", "2", "6", "ENTER"]
+
+    def test_input_settings_are_left_alone(self):
+        with TerminalDevice(VirtualTerminal("supported")) as device:
+            backend = _protected_backend(device)
+            before = termios.tcgetattr(device.fd)
+            backend.confirm_alternate_screen()
+            after = termios.tcgetattr(device.fd)
+
+        assert after == before
+
+    def test_keys_arriving_with_the_reply_are_kept_in_order(self):
+        controller, device = pty.openpty()
+        replies: list[bytes | None] = [ACTIVE_REPORT, b"a" + ACTIVE_REPORT + b"b"]
+        responder = threading.Thread(target=_answer_queries, args=(controller, replies))
+        responder.start()
+        backend = PosixTerminalBackend(device, device, reply_timeout=1.0)
+        backend.enter_alternate_screen()
+        backend.enable_hidden_input()
+
+        confirmed = backend.confirm_alternate_screen()
+        responder.join()
+        os.write(controller, b"\x04")
+        keys = _keys_until_end(backend)
+
+        os.close(device)
+        os.close(controller)
+        assert confirmed
+        assert keys == ["a", "b"]
+
+    def test_terminal_that_hangs_up_is_not_confirmed_at_once(self):
+        controller, device = pty.openpty()
+        responder = threading.Thread(target=_answer_queries, args=(controller, [ACTIVE_REPORT, None]))
+        responder.start()
+        backend = PosixTerminalBackend(device, device, reply_timeout=5.0)
+        backend.enter_alternate_screen()
+        backend.enable_hidden_input()
+        started = time.monotonic()
+
+        confirmed = backend.confirm_alternate_screen()
+
+        elapsed = time.monotonic() - started
+        responder.join()
+        os.close(device)
+        assert not confirmed
+        assert elapsed < 1.0
+
+    def test_terminal_that_is_gone_is_not_confirmed(self):
+        controller, device = pty.openpty()
+        responder = threading.Thread(target=_answer_queries, args=(controller, [ACTIVE_REPORT]))
+        responder.start()
+        backend = PosixTerminalBackend(device, device, reply_timeout=1.0)
+        backend.enter_alternate_screen()
+        backend.enable_hidden_input()
+        responder.join()
+        os.close(controller)
+
+        confirmed = backend.confirm_alternate_screen()
+
+        os.close(device)
+        assert not confirmed
+
+
+class TestHiddenInputDuringTheObservation:
+    def test_hidden_input_is_confirmed_again(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            confirmed = _hidden_backend(device).confirm_hidden_input()
+
+        assert confirmed
+
+    @pytest.mark.parametrize("flag", ["ECHO", "ECHONL"])
+    def test_echo_turned_back_on_is_not_confirmed(self, flag):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            _turn_on(device.fd, getattr(termios, flag))
+            confirmed = backend.confirm_hidden_input()
+
+        assert not confirmed
+
+    def test_unreadable_settings_are_not_confirmed(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            with FaultyTermios("unreadable"):
+                confirmed = backend.confirm_hidden_input()
+
+        assert not confirmed
+
+    def test_redirected_input_is_not_confirmed(self):
+        input_read, input_write = os.pipe()
+
+        confirmed = PosixTerminalBackend(input_read, input_write).confirm_hidden_input()
+
+        os.close(input_read)
+        os.close(input_write)
+        assert not confirmed
+
+
+class TestProtectedEntryDuringTheObservation:
+    def test_keys_typed_ahead_across_prompts_all_arrive(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
+            device.type("02\r2026\rcafé under stars\r")
+            _end_input_once_shown(device, "Gravitational constant: \n")
+            entries = [
+                protected.read_visible_line("Orbital model: "),
+                protected.read_visible_line("Epoch: "),
+                protected.read_hidden_line("Gravitational constant: "),
+            ]
+
+        assert entries == ["02", "2026", "café under stars"]
+        assert terminal.alternate_screen == "Orbital model: 02\nEpoch: 2026\nGravitational constant: \n"
+        assert terminal.normal_screen == PROMPT
+
+    def test_echo_turned_on_while_waiting_stops_after_one_key(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
+            echo_on = lambda: _turn_on(device.fd, termios.ECHO)  # noqa: E731
+            device.type_when_shown("Gravitational constant: ", f"{ENTRY}\r", first=echo_on)
+            with pytest.raises(ProtectionLostError) as raised:
+                protected.read_hidden_line("Gravitational constant: ")
+            unread = device.read_input()
+
+        assert str(raised.value) == HIDDEN_INPUT_LOST
+        assert unread == f"{ENTRY[1:]}\n".encode()
+        assert terminal.alternate_screen == f"Gravitational constant: {ENTRY}\n"
+        assert terminal.normal_screen == PROMPT
+
+    def test_alternate_screen_dropped_while_waiting_stops_before_echoing(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
+            device.type_when_shown("Epoch: ", "2026\r", first=terminal.lose_alternate_screen)
+            with pytest.raises(ProtectionLostError) as raised:
+                protected.read_visible_line("Epoch: ")
+
+        assert str(raised.value) == ALTERNATE_SCREEN_LOST
+        assert terminal.alternate_screen == "Epoch: "
+        assert terminal.normal_screen == PROMPT

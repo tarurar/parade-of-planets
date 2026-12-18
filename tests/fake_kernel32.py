@@ -3,18 +3,22 @@
 Handles are plain integers. Each one names a screen buffer or the console
 input; the console shows exactly one buffer at a time. Constructor flags
 reproduce consoles whose standard output is redirected, that cannot create
-a buffer, that refuse the switch or a cursor move, or that report success
-without showing the new buffer. Further flags reproduce redirected standard
+a buffer, that refuse the switch or a cursor move, that stop describing
+their buffers, or that report success without showing the new buffer. Further flags reproduce redirected standard
 input and consoles that cannot read or change the input mode, keep echoing
 after reporting success, or cannot report the mode once echo is off.
 
 ``typed`` holds what the observer types, delivered one UTF-16 code unit
 per read. Each buffer keeps the text written to it until it is erased.
+``while_waiting`` maps a position in ``typed`` to something that happens
+while the observatory waits for that code unit, such as another program
+on the same console showing a different buffer or turning echo back on.
 """
 
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 STD_INPUT_HANDLE = -10
@@ -50,6 +54,7 @@ class FakeKernel32:
     activates_buffers: bool = True
     shows_activated_buffer: bool = True
     positions_cursor: bool = True
+    describes_buffers: bool = True
     opens_active_buffer: bool = True
     original_cursor: tuple[int, int] = (4, 2)
     console_input: bool = True
@@ -59,6 +64,7 @@ class FakeKernel32:
     reports_hidden_input: bool = True
     input_mode: int = DEFAULT_INPUT_MODE
     typed: str = ""
+    while_waiting: dict[int, Callable[[], None]] = field(default_factory=dict)
     writes_console: bool = True
     write_limit: int = 2**31
     window: tuple[int, int] = (80, 25)
@@ -67,6 +73,7 @@ class FakeKernel32:
     closed: list[int] = field(default_factory=list)
     active: int = _ORIGINAL
     _next_handle: int = 100
+    _units_read: int = 0
 
     def __post_init__(self) -> None:
         self.buffers[_ORIGINAL] = ScreenBuffer(cursor=self.original_cursor, window=self.window)
@@ -99,6 +106,19 @@ class FakeKernel32:
     def open_handles(self) -> set[int]:
         return {handle for handle in [*self.buffers, *self.aliases] if handle != _ORIGINAL} - set(self.closed)
 
+    def show_original_buffer(self) -> None:
+        """Another program on the console shows the original buffer again."""
+        self.active = _ORIGINAL
+
+    def show_another_buffer(self) -> None:
+        """Another program on the console shows a buffer of its own, with the cursor at the top left."""
+        self.active = self._new_handle()
+        self.buffers[self.active] = ScreenBuffer(window=self.window)
+
+    def turn_echo_on(self) -> None:
+        """Another program on the console turns input echo back on."""
+        self.input_mode |= ENABLE_ECHO_INPUT
+
     def GetStdHandle(self, std_handle: int) -> int:
         if std_handle == STD_INPUT_HANDLE:
             return _CONSOLE_INPUT if self.console_input else _REDIRECTED_INPUT
@@ -120,9 +140,14 @@ class FakeKernel32:
         return 1
 
     def ReadConsoleW(self, handle: int, buffer, count: int, read, control) -> int:
-        if handle != _CONSOLE_INPUT or not self._typed_units:
+        if handle != _CONSOLE_INPUT:
+            return 0
+        if (event := self.while_waiting.pop(self._units_read, None)) is not None:
+            event()
+        if not self._typed_units:
             return 0
         buffer[0] = self._typed_units.popleft()
+        self._units_read += 1
         read.contents.value = 1
         return 1
 
@@ -146,7 +171,7 @@ class FakeKernel32:
 
     def GetConsoleScreenBufferInfo(self, handle: int, info) -> int:
         buffer = self._buffer(handle)
-        if buffer is None:
+        if buffer is None or not self.describes_buffers:
             return 0
         info.contents.dwSize.X, info.contents.dwSize.Y = buffer.size
         info.contents.dwCursorPosition.X, info.contents.dwCursorPosition.Y = buffer.cursor
