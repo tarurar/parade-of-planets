@@ -7,6 +7,8 @@ import sysconfig
 import pytest
 
 from parade.print.cli import _default_filename, main
+from tests.ephemeris_halves import BOTTOM, TOP, assert_heading, assert_planetary_arc, half_of
+from tests.pdf_layout import read_pages
 
 _COUNT_ERROR = "Epoch count must be at least 1."
 _RANGE_ERROR = "First and last epochs must be between 0001 and 9999."
@@ -109,6 +111,25 @@ _ENTRY_POINTS = [
 
 
 class TestPrintEntryPoints:
+    @pytest.mark.parametrize("command", _ENTRY_POINTS)
+    def test_identifies_each_occupied_half(self, tmp_path, command):
+        result = subprocess.run(
+            [*command(), "--start", "1", "--years", "3"],
+            cwd=tmp_path,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 0
+        first, second = read_pages(str(tmp_path / "parade_1_3y.pdf"))
+        for page, half, epoch in [(first, TOP, "0001"), (first, BOTTOM, "0002"), (second, TOP, "0003")]:
+            assert_heading(page, half, epoch)
+            assert_planetary_arc(page, half)
+        assert half_of(second, BOTTOM).texts == []
+        assert half_of(second, BOTTOM).paths == []
+
     @pytest.mark.parametrize("command", _ENTRY_POINTS)
     def test_prints_range_ending_at_9999(self, tmp_path, command):
         result = subprocess.run(
