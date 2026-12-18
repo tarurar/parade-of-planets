@@ -176,8 +176,13 @@ Each call performs the 2 GiB epoch calculation once.
 - `observe` and `chart` need at least 16 characters after NFC, with no
   required capitals, digits or punctuation, and ask for the constant again
   to confirm it. If the two entries differ, both are asked for again.
-- `interpret` and `read` ask once, with no minimum length or confirmation,
-  so an existing chart stays readable.
+- `observe` and `chart` also decline a phrase made only of whitespace, one
+  character repeated throughout or a short sequence repeated throughout,
+  such as `abcabcabcabcabcabc`, and ask again without showing the entry.
+  Spaces in any other phrase stay significant, and a constellation may
+  still consist entirely of voids.
+- `interpret` and `read` ask once, with no minimum length, repetition check
+  or confirmation, so an existing chart stays readable.
 
 ## Development Setup
 
