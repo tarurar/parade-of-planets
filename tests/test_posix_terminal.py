@@ -375,6 +375,7 @@ class TestReadKey:
             pytest.param("\x7f", ["BACKSPACE"], id="delete"),
             pytest.param("\x08", ["BACKSPACE"], id="ctrl-h"),
             pytest.param("\x04", ["EOF"], id="ctrl-d"),
+            pytest.param("\x15", ["CLEAR_LINE"], id="ctrl-u"),
             pytest.param("\t", ["\t"], id="tab"),
         ],
     )
@@ -536,7 +537,7 @@ class TestProtectedEntry:
         terminal = VirtualTerminal("supported", normal_screen=PROMPT)
 
         with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
-            device.type("  café under starx\x7fs \r")
+            device.type("dog\x15  café under starx\x7fs \r")
             entry = protected.read_hidden_line("Gravitational constant: ")
 
         assert entry == "  café under stars "

@@ -47,6 +47,7 @@ _CONVENTIONAL_SIZE = (80, 24)
 
 ENTER = "ENTER"
 BACKSPACE = "BACKSPACE"
+CLEAR_LINE = "CLEAR_LINE"
 UP = "UP"
 DOWN = "DOWN"
 PAGE_UP = "PAGE_UP"
@@ -63,11 +64,12 @@ _CONTROL_KEYS = {
     "\n": ENTER,
     "\x7f": BACKSPACE,
     "\x08": BACKSPACE,
+    "\x15": CLEAR_LINE,
     "\x03": CTRL_C,
     "\x04": EOF,
     "\x1a": EOF,
-    "\x1b": ESCAPE,
 }
+_CONSOLE_KEYS = {**_CONTROL_KEYS, "\x1b": CLEAR_LINE}  # Esc clears the line in a Windows console
 _ESCAPE_SEQUENCES = {
     b"[A": UP,
     b"[B": DOWN,
@@ -85,6 +87,7 @@ _ESCAPE_SEQUENCES = {
     b"OF": END,
 }
 _UTF8_CONTINUATIONS = ((0xC2, 0xDF, 1), (0xE0, 0xEF, 2), (0xF0, 0xF4, 3))
+_ERASE = "\b \b"
 _HIGH_SURROGATES = ("\ud800", "\udbff")
 _LOW_SURROGATES = ("\udc00", "\udfff")
 
@@ -208,15 +211,8 @@ class ProtectedTerminal:
     def _read_line(self, *, echo: bool) -> str:
         characters: list[str] = []
         while (key := self._read_key()) != ENTER:
-            if key == BACKSPACE and characters:
-                characters.pop()
-                shown = "\b \b"
-            elif _is_character(key):
-                characters.append(key)
-                shown = key
-            else:
-                continue
-            if echo:
+            shown = _edit(characters, key)
+            if echo and shown:
                 self.write(shown)
         self.write("\n")
         return "".join(characters)
@@ -245,6 +241,21 @@ class ProtectedTerminal:
             self._backend.restore_input()
         finally:
             self._backend.leave_alternate_screen()
+
+
+def _edit(characters: list[str], key: str) -> str:
+    """Apply a key to the entry and return what a visible entry shows for it."""
+    if key == BACKSPACE and characters:
+        characters.pop()
+        return _ERASE
+    if key == CLEAR_LINE:
+        erased = _ERASE * len(characters)
+        characters.clear()
+        return erased
+    if _is_character(key):
+        characters.append(key)
+        return key
+    return ""
 
 
 def _is_character(key: str) -> bool:
@@ -517,8 +528,8 @@ class WindowsTerminalBackend:
 
     Text goes to the alternate buffer itself, never to standard output,
     which still names the original buffer. Without virtual terminal input
-    the console delivers characters and Enter, Backspace and Ctrl-Z, but
-    not the navigation keys.
+    the console delivers characters and Enter, Backspace, Esc and Ctrl-Z,
+    but not the navigation keys.
     """
 
     def __init__(self, kernel32: Kernel32) -> None:
@@ -570,7 +581,7 @@ class WindowsTerminalBackend:
             return EOF
         if _HIGH_SURROGATES[0] <= unit <= _HIGH_SURROGATES[1]:
             unit = self._join_surrogates(unit)
-        return _CONTROL_KEYS.get(unit, unit)
+        return _CONSOLE_KEYS.get(unit, unit)
 
     def write(self, text: str) -> None:
         alternate = self._require_alternate()

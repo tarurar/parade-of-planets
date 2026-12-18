@@ -149,6 +149,12 @@ class TestHiddenEntry:
 
         assert entry == "c"
 
+    def test_clearing_the_line_starts_the_entry_again_without_a_trace(self):
+        entry, backend = _read_hidden(["d", "o", "g", "CLEAR_LINE", "c", "a", "t", "ENTER"], prompt="Celestial body: ")
+
+        assert entry == "cat"
+        assert backend.screen == "Celestial body: \n"
+
     def test_navigation_and_control_keys_are_not_part_of_the_entry(self):
         keys = ["c", "UP", "\t", "a", "UNKNOWN", "ESCAPE", "\x9b", "PAGE_DOWN", "t", "ENTER"]
 
@@ -198,6 +204,12 @@ class TestVisibleEntry:
 
         assert entry == "2026"
         assert backend.screen == "Epoch: 20x\b \b26\n"
+
+    def test_clearing_the_line_erases_every_echoed_character(self):
+        entry, backend = _read_visible(["2", "0", "CLEAR_LINE", "2", "6", "ENTER"])
+
+        assert entry == "26"
+        assert backend.screen == "Epoch: 20\b \b\b \b26\n"
 
     def test_backspace_on_an_empty_entry_echoes_nothing(self):
         entry, backend = _read_visible(["BACKSPACE", "2", "ENTER"])
@@ -442,7 +454,8 @@ class TestWindowsReadKey:
             pytest.param("\x7f", ["BACKSPACE"], id="delete"),
             pytest.param("\x03", ["CTRL_C"], id="ctrl-c"),
             pytest.param("\x1a", ["EOF"], id="ctrl-z"),
-            pytest.param("\x1b", ["ESCAPE"], id="escape"),
+            pytest.param("\x1b", ["CLEAR_LINE"], id="escape"),
+            pytest.param("\x15", ["CLEAR_LINE"], id="ctrl-u"),
             pytest.param("\ud83ex", ["\ud83e", "x"], id="lone-high-surrogate"),
             pytest.param("\ud83e", ["\ud83e", "EOF"], id="high-surrogate-at-the-end"),
         ],

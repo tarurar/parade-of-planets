@@ -281,6 +281,25 @@ class TestRejectedInvocation:
         assert _files(workspace) == {}
 
     @pytest.mark.parametrize("command", COMMANDS)
+    def test_entries_in_a_redirected_file_stay_unread(self, tmp_path, parade, command):
+        terminal = VirtualTerminal("supported", normal_screen=SHELL)
+        workspace = _workspace(tmp_path)
+        entries = tmp_path / "entries.txt"
+        entries.write_text(f"02\n2026\n1\n{CONSTANT}\nc\n")
+
+        with entries.open("rb") as stdin:
+            status = run_in_terminal(
+                [*parade, command], terminal, cwd=workspace, env=_environment(workspace), stdin=stdin
+            )
+            offset = os.lseek(stdin.fileno(), 0, os.SEEK_CUR)
+
+        assert status != 0
+        assert offset == 0
+        assert terminal.normal_screen == SHELL + ALTERNATE_SCREEN_REQUIRED
+        assert terminal.alternate_screen_requests == []
+        assert _files(workspace) == {}
+
+    @pytest.mark.parametrize("command", COMMANDS)
     def test_redirected_input_with_private_environment_is_refused(self, tmp_path, parade, command):
         terminal = VirtualTerminal("supported", normal_screen=SHELL)
         workspace = _workspace(tmp_path)
