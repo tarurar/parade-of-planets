@@ -1,8 +1,15 @@
-"""Orbital model 02 — calendar and phase rules that need no gravitational constant."""
+"""Orbital model 02 — the rules that relate celestial bodies to phases."""
 
 import calendar
 import hashlib
+import hmac
 from typing import Literal
+
+from _argon2_cffi_bindings import lib
+from argon2.exceptions import HashingError
+from argon2.low_level import Type, error_to_str, hash_secret_raw
+
+from parade.catalog import CONSTELLATION_CATALOG
 
 ORBITAL_MODEL_02 = "02"
 MIN_EPOCH = 1
@@ -10,6 +17,11 @@ MAX_EPOCH = 9999
 MIN_CYCLE = 1
 MAX_CYCLE = 12
 AVAILABLE_PHASES_PER_CYCLE = 27
+ARGON2_VERSION = 0x13
+ARGON2_MEMORY_KIB = 2_097_152
+ARGON2_TIME_COST = 1
+ARGON2_PARALLELISM = 4
+ARGON2_HASH_LEN = 32
 
 _MODEL_02_SPELLINGS = ("2", "02")
 
@@ -97,6 +109,71 @@ def validate_phase(phase: int, epoch: int, cycle: int, *, orbital_model: str | i
     if phase not in available_phases(epoch, cycle, orbital_model=orbital_model):
         raise InvalidPhaseError(cycle, "silent")
     return phase
+
+
+class InsufficientMemoryError(MemoryError):
+    """The computer cannot allocate the memory orbital model 02 requires."""
+
+
+_MEMORY_ALLOCATION_FAILURE = error_to_str(lib.ARGON2_MEMORY_ALLOCATION_ERROR)
+
+
+def derive_epoch_key(
+    normalized_constant_bytes: bytes, epoch: int, *, orbital_model: str | int = ORBITAL_MODEL_02
+) -> bytes:
+    """Return the 32-byte epoch result for a gravitational constant already in NFC and UTF-8.
+
+    Uses the fixed 2 GiB profile and never substitutes a smaller one.
+    """
+    parse_orbital_model(orbital_model)
+    validate_epoch(epoch)
+    try:
+        return hash_secret_raw(
+            secret=normalized_constant_bytes,
+            salt=f"parade/02/y/{epoch:04d}".encode("ascii"),
+            time_cost=ARGON2_TIME_COST,
+            memory_cost=ARGON2_MEMORY_KIB,
+            parallelism=ARGON2_PARALLELISM,
+            hash_len=ARGON2_HASH_LEN,
+            type=Type.ID,
+            version=ARGON2_VERSION,
+        )
+    except MemoryError:
+        raise _insufficient_memory() from None
+    except HashingError as error:
+        if str(error) != _MEMORY_ALLOCATION_FAILURE:
+            raise
+        raise _insufficient_memory() from None
+
+
+def cycle_body_order(
+    epoch_key: bytes, epoch: int, cycle: int, *, orbital_model: str | int = ORBITAL_MODEL_02
+) -> tuple[str, ...]:
+    """Return the 27 celestial bodies ordered by their orbital signatures for the cycle."""
+    _real_days(epoch, cycle, orbital_model)
+    ranked = sorted(
+        range(len(CONSTELLATION_CATALOG)),
+        key=lambda index: (_orbital_signature(epoch_key, epoch, cycle, index), index),
+    )
+    return tuple(CONSTELLATION_CATALOG[index] for index in ranked)
+
+
+def pair_cycle(
+    epoch_key: bytes, epoch: int, cycle: int, *, orbital_model: str | int = ORBITAL_MODEL_02
+) -> tuple[dict[str, int], dict[int, str]]:
+    """Pair the ordered bodies with the available days by position, in both directions."""
+    bodies = cycle_body_order(epoch_key, epoch, cycle, orbital_model=orbital_model)
+    days = available_phases(epoch, cycle, orbital_model=orbital_model)
+    return dict(zip(bodies, days, strict=True)), dict(zip(days, bodies, strict=True))
+
+
+def _insufficient_memory() -> InsufficientMemoryError:
+    return InsufficientMemoryError("Insufficient memory for orbital model 02 (requires 2 GiB).")
+
+
+def _orbital_signature(epoch_key: bytes, epoch: int, cycle: int, index: int) -> bytes:
+    text = f"parade/02/body/{epoch:04d}/{cycle:02d}/{index:02d}"
+    return hmac.digest(epoch_key, text.encode("ascii"), "sha256")
 
 
 def _real_days(epoch: int, cycle: int, orbital_model: str | int) -> range:

@@ -63,3 +63,10 @@ class TestValidation:
     def test_multi_char_rejected(self):
         with pytest.raises(ValueError, match="Unknown celestial body"):
             validate_celestial_body("ab")
+
+    @pytest.mark.parametrize("body", ["Q", "7", "☄", "ж"])
+    def test_rejection_does_not_reveal_the_body(self, body):
+        with pytest.raises(ValueError) as excinfo:
+            validate_celestial_body(body)
+
+        assert body not in str(excinfo.value)

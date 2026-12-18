@@ -7,6 +7,7 @@ name = "parade-of-planets"
 version = "0.1.0"
 description = "Parade of planets phase calculator"
 requires-python = ">=3.12"
+dependencies = ["argon2-cffi>=23.1"]
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -53,4 +54,8 @@ warn_unused_configs = true
 
 [[tool.mypy.overrides]]
 module = "reportlab.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "_argon2_cffi_bindings"
 ignore_missing_imports = true
