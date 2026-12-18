@@ -52,12 +52,14 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
             ("Epoch: ", "2026"),
             ("Cycle: ", "1"),
             ("Gravitational constant: ", CONSTANT),
+            ("Confirm gravitational constant: ", CONSTANT),
             ("Celestial body: ", "c"),
         ],
         "Orbital model: 02\n"
         "Epoch: 2026\n"
         "Cycle: 1\n"
         "Gravitational constant: \n"
+        "Confirm gravitational constant: \n"
         "Celestial body: \n"
         "Observation results\n\n"
         "Epoch 2026    Cycle 1    Phase 24\n" + RESULTS_FOOTER,
@@ -83,11 +85,13 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
             ("Orbital model: ", "02"),
             ("Epoch: ", "2026"),
             ("Gravitational constant: ", CONSTANT),
+            ("Confirm gravitational constant: ", CONSTANT),
             ("Constellation for epoch 2026: ", "cat"),
         ],
         "Orbital model: 02\n"
         "Epoch: 2026\n"
         "Gravitational constant: \n"
+        "Confirm gravitational constant: \n"
         "Constellation for epoch 2026: \n"
         "Observation results\n\n"
         "Epoch 2026    Orbital model 02\n"
