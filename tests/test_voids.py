@@ -61,6 +61,10 @@ def _chart_rows(phases: list[int]) -> list[str]:
     return [f"{MONTHS[cycle - 1]:<12}{phase:>2}" for cycle, phase in enumerate(phases, start=1)]
 
 
+def _chart_output(epoch: str, model: str, phases: list[int]) -> str:
+    return f"Epoch {epoch}    Orbital model {model}\n" + "".join(f"{row}\n" for row in _chart_rows(phases))
+
+
 def _cycle_pairs(phases: list[int]) -> list[tuple[int, int]]:
     return list(enumerate(phases, start=1))
 
@@ -255,7 +259,7 @@ class TestVoidSessionsFakeTerminal:
         constellation: str,
         expected_days: list[int],
     ) -> None:
-        keys = [*keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, constellation), "ENTER"]
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, constellation, "")
 
         outcome = _run_cli("chart", capsys, keys)
 
@@ -265,7 +269,8 @@ class TestVoidSessionsFakeTerminal:
             + "Orbital model: 02\nEpoch: 2026\n"
             + "Gravitational constant: \nConfirm gravitational constant: \n"
             + "Constellation for epoch 2026: \n"
-            + _results("Epoch 2026    Orbital model 02", *_chart_rows(expected_days))
+            + _chart_output("2026", "02", expected_days)
+            + "Constellation for epoch 2027: \n"
         )
         for unused_month in MONTHS[len(expected_days) :]:
             assert unused_month not in outcome.screen
@@ -286,7 +291,7 @@ class TestVoidSessionsFakeTerminal:
     def test_run_chart_rejects_thirteen_voids_then_accepts_single_void(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]]
     ) -> None:
-        keys = [*keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, " " * 13, " "), "ENTER"]
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, " " * 13, " ", "")
 
         outcome = _run_cli("chart", capsys, keys)
 
@@ -297,7 +302,8 @@ class TestVoidSessionsFakeTerminal:
             + "Gravitational constant: \nConfirm gravitational constant: \n"
             + f"Constellation for epoch 2026: \n{CONSTELLATION_CORRECTION}"
             + "Constellation for epoch 2026: \n"
-            + _results("Epoch 2026    Orbital model 02", "January      1")
+            + _chart_output("2026", "02", [1])
+            + "Constellation for epoch 2027: \n"
         )
         assert outcome.output == ""
         assert epoch_key_spy == [(CAFE_UNDER_STARS.encode(), 2026)]
@@ -339,7 +345,9 @@ class TestVoidSessionsFakeTerminal:
         outcome = _run_cli("chart", capsys, keys)
 
         assert outcome.status == 0
-        assert outcome.screen.endswith(_results("Epoch 2026    Orbital model 02", *_chart_rows([11, 27, 28, 30])))
+        assert outcome.screen.endswith(
+            _chart_output("2026", "02", [11, 27, 28, 30]) + "Constellation for epoch 2027: \n"
+        )
         assert epoch_key_spy == [(CAFE_UNDER_STARS.encode(), 2026)]
 
     def test_run_chart_backspace_of_only_void_ends_input_without_argon2(
@@ -476,9 +484,10 @@ class TestVoidsAtTheTerminal:
             (f"Constellation for epoch {epoch}: ", constellation),
         ]
 
+        next_prompt = f"Constellation for epoch {int(epoch) + 1:04d}: "
         with TerminalSession([*parade_command, "chart"], terminal, cwd=workspace, env=_environment(workspace)) as sess:
             shown = _type_entries(sess, entries)
-            sess.wait_for(_shows_next(RESULTS_FOOTER, shown))
+            sess.wait_for(_shows_next(next_prompt, shown))
             sess.type("\r")
             status = sess.wait()
 
@@ -488,12 +497,13 @@ class TestVoidsAtTheTerminal:
             + f"Orbital model: {model}\nEpoch: {epoch}\n"
             + "Gravitational constant: \nConfirm gravitational constant: \n"
             + f"Constellation for epoch {epoch}: \n"
-            + _results(f"Epoch {epoch}    Orbital model 02", *_chart_rows(expected_days))
+            + _chart_output(epoch, "02", expected_days)
+            + f"{next_prompt}\n"
         )
         for unused_month in MONTHS[len(expected_days) :]:
             assert unused_month not in terminal.alternate_screen
         assert CAFE_UNDER_STARS not in terminal.alternate_screen + terminal.normal_screen
-        assert terminal.erasures == [True]
+        assert terminal.erasures == []
         requests = terminal.alternate_screen_requests
         assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
         assert terminal.normal_screen == SHELL
