@@ -7,6 +7,8 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.pdfgen.canvas import Canvas
 
+from parade.print._range import validate_epoch_range as validate_epoch_range
+
 _MONTH_ABBR = [
     "",
     "Jan",
@@ -24,9 +26,6 @@ _MONTH_ABBR = [
 ]
 
 _WEEKDAY_HEADERS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
-
-_MIN_EPOCH = 1
-_MAX_EPOCH = 9999
 
 _MARGIN = 15 * mm
 _YEAR_GAP = 8 * mm
@@ -50,15 +49,6 @@ _ARC_PLANETS = (
     (425.0, 90.0, 8.0),
     (500.0, 105.6, 6.0),
 )
-
-
-def validate_epoch_range(start_year: int, num_years: int) -> None:
-    """Reject a request unless its first and last epochs fall within 0001 through 9999."""
-    if num_years < 1:
-        raise ValueError("Epoch count must be at least 1.")
-    last_year = start_year + num_years - 1
-    if not _MIN_EPOCH <= start_year <= last_year <= _MAX_EPOCH:
-        raise ValueError("First and last epochs must be between 0001 and 9999.")
 
 
 def render_ephemeris_pdf(start_year: int, num_years: int, output_path: str) -> None:

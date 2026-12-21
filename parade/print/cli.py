@@ -6,7 +6,7 @@ import argparse
 import sys
 from typing import NoReturn
 
-from parade.model02 import MAX_EPOCH, MIN_EPOCH
+from parade.print._range import validate_epoch_range
 
 _INVALID_ARGUMENTS = "Invalid printing arguments. Run 'parade-print --help' to see the options."
 _RENDER_FAILED = "Unable to write the ephemeris PDF."
@@ -60,17 +60,9 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _validate_range(start_year: int, num_years: int) -> None:
-    if num_years < 1:
-        raise ValueError("Epoch count must be at least 1.")
-    last_year = start_year + num_years - 1
-    if not (MIN_EPOCH <= start_year <= MAX_EPOCH and MIN_EPOCH <= last_year <= MAX_EPOCH):
-        raise ValueError(f"First and last epochs must be between {MIN_EPOCH:04d} and {MAX_EPOCH:04d}.")
-
-
 def _handle_print(args: argparse.Namespace) -> None:
     try:
-        _validate_range(args.start, args.years)
+        validate_epoch_range(args.start, args.years)
     except ValueError as error:
         print(error, file=sys.stderr)
         sys.exit(1)
@@ -79,6 +71,9 @@ def _handle_print(args: argparse.Namespace) -> None:
         from parade.print.renderer import render_ephemeris_pdf
     except ModuleNotFoundError:
         print(_PRINT_DEPENDENCY_MISSING, file=sys.stderr)
+        sys.exit(1)
+    except Exception:
+        print(_RENDER_FAILED, file=sys.stderr)
         sys.exit(1)
 
     output = args.output or _default_filename(args.start, args.years)

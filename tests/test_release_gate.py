@@ -149,8 +149,7 @@ class TestEvaluateReleaseSummary:
                 collected.extend(item.nodeid for item in session.items)
 
         exit_code = pytest.main(
-            ["tests/test_model02_release.py", "-m", "release", "--collect-only", "-q", "--no-cov"],
-            plugins=[_CollectOnly()],
+            ["tests", "-m", "release", "--collect-only", "-q", "--no-cov"], plugins=[_CollectOnly()]
         )
 
         assert exit_code == 0

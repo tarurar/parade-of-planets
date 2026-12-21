@@ -153,21 +153,35 @@ class TestPrintCli:
         assert result.stderr == ""
 
     def test_missing_reportlab_reports_safe_install_diagnostic(self, tmp_path):
-        result = _run_without_reportlab(tmp_path, ["--start", "2026", "--years", "1"])
+        result = _run_with_reportlab_failure(tmp_path, ["--start", "2026", "--years", "1"], "ModuleNotFoundError")
 
         assert result.returncode == 1
         assert result.stdout == ""
         assert result.stderr == f"{_PRINT_DEP_ERROR}\n"
         assert "Traceback" not in result.stderr
 
+    @pytest.mark.parametrize("error_name", ["ImportError", "OSError"])
+    def test_broken_renderer_import_reports_safe_diagnostic(self, tmp_path, error_name):
+        result = _run_with_reportlab_failure(tmp_path, ["--start", "2026", "--years", "1"], error_name)
+
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert result.stderr == f"{_RENDER_FAILED_ERROR}\n"
+        assert _SENTINEL not in result.stdout + result.stderr
+        assert "Traceback" not in result.stderr
+
 
 def _run_without_reportlab(cwd, argv: list[str]) -> subprocess.CompletedProcess[str]:
+    return _run_with_reportlab_failure(cwd, argv, "ModuleNotFoundError")
+
+
+def _run_with_reportlab_failure(cwd, argv: list[str], error_name: str) -> subprocess.CompletedProcess[str]:
     script = (
         "import sys\n"
         "class _BlockReportlab:\n"
         "    def find_spec(self, name, *args):\n"
         "        if name.startswith('reportlab'):\n"
-        "            raise ModuleNotFoundError(name)\n"
+        f"            raise {error_name}({_SENTINEL!r})\n"
         "sys.meta_path.insert(0, _BlockReportlab())\n"
         "from parade.print.cli import main\n"
         f"main({argv!r})\n"
