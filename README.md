@@ -159,6 +159,62 @@ screen. With the same constant in epoch `2027`, entering `16,25,4` also
 reads `"cat"`. Quotation marks show where the constellation starts and
 ends, so leading and trailing voids stay visible.
 
+#### Walkthrough: damaged and missing marks
+
+Run `parade read` (or `python -m parade read`) and enter orbital model
+`02`, epoch `2026` and the hidden fictional gravitational constant
+`café under stars`. All private entries stay inside the protected
+terminal prompts — never pass them on the command line, in an
+environment variable or through redirected input.
+
+1. At `Phases for epoch 2026: `, enter `24,?,9`. The `?` holds the
+   unreadable February mark so March stays aligned in the third cycle.
+2. At `Phases for epoch 2027: `, enter `16,31`. The observatory flags
+   February, creates no extra epoch, keeps the 2026 reading and prompts
+   again at `2027`.
+3. At that same `Phases for epoch 2027: ` prompt, enter `-` on a line
+   of its own to reserve the entire missing chart without guessing its
+   length.
+4. At `Phases for epoch 2028: `, enter `30,20,20`. February 20 is a
+   void in the leap year 2028.
+5. At `Phases for epoch 2029: `, press Enter on an empty line to end
+   input and open **Observation results**.
+
+```text
+Orbital model: 02
+Epoch: 2026
+Gravitational constant:
+Phases for epoch 2026: 24,?,9
+Phases for epoch 2027: 16,31
+Cycle 2 (February) has no such day. Check the date on the ephemeris.
+Phases for epoch 2027: -
+Phases for epoch 2028: 30,20,20
+Phases for epoch 2029:
+```
+
+```text
+Observation results
+
+Epoch 2026    "c?t"
+Epoch 2027    [missing]
+Epoch 2028    "a b"
+
+Press Enter to exit
+```
+
+A `?` reserves one unreadable cycle inside a chart and stays inside the
+quotes. A lone `-` reserves an entire missing chart and appears as
+`[missing]` without quotes. A space inside quotes is a void, and an
+empty line ends the series without adding an epoch. Retrying an invalid
+line keeps all earlier readings and advances only once after an accepted
+entry.
+
+If a series has more rows than fit on one screen, scroll inside the
+alternate screen with `Up`, `Down`, `j`, `k`, `Page Up`, `Page Down`,
+`Space`, `Home` or `End`. Press Enter separately to dismiss
+**Observation results** and restore the previous screen without leaving
+the readings in normal scrollback.
+
 ### Observe one celestial body
 
 ```bash
