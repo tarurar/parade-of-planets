@@ -447,12 +447,16 @@ class TestCrossPlatformSessionsRelease:
 
         captured = capsys.readouterr()
         buffer_text = "".join(buffer.text for buffer in console.created_buffers)
+        buffer_transcript = "".join(buffer.transcript for buffer in console.created_buffers)
         assert status == 0
         assert 'Epoch 2026    "cat"' in buffer_text
-        _assert_no_constant_disclosed(buffer_text + console.original_buffer.text + captured.out + captured.err)
+        assert "Gravitational constant: \n" in buffer_transcript
+        _assert_no_constant_disclosed(
+            buffer_transcript + console.original_buffer.transcript + captured.out + captured.err
+        )
         assert captured.out == ""
         assert captured.err == ""
-        assert console.original_buffer.text == ""
+        assert console.original_buffer.transcript == ""
         assert console.shows_original_buffer
         assert console.open_handles == set()
         assert console.input_mode == DEFAULT_INPUT_MODE

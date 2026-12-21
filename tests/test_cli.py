@@ -419,15 +419,18 @@ class TestPortablePrivacyAndLogs:
 
         captured = capsys.readouterr()
         alt_text = "".join(buffer.text for buffer in console.created_buffers)
-        leaked = captured.out + captured.err + console.original_buffer.text + caplog.text
+        alt_transcript = "".join(buffer.transcript for buffer in console.created_buffers)
+        leaked = captured.out + captured.err + console.original_buffer.transcript + caplog.text
         assert status == 0
         assert seen_constants == [_PORTABLE_CONSTANT.encode("utf-8")]
         assert 'Epoch 2026    "cat"' in alt_text
-        assert _PORTABLE_CONSTANT not in alt_text + leaked
-        assert SENTINEL not in alt_text + leaked
+        assert "Gravitational constant: \n" in alt_transcript
+        assert _PORTABLE_CONSTANT not in alt_transcript + leaked
+        assert "cafe\u0301 under stars" not in alt_transcript + leaked
+        assert SENTINEL not in alt_transcript + leaked
         assert captured.out == ""
         assert captured.err == ""
-        assert console.original_buffer.text == ""
+        assert console.original_buffer.transcript == ""
         assert caplog.text == ""
         assert console.shows_original_buffer
         assert console.input_mode == DEFAULT_INPUT_MODE
