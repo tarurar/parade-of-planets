@@ -199,12 +199,12 @@ class TestReadingIgnoresWeakList:
         self, capsys, monkeypatch, epoch_calculations, constant
     ):
         before_body = interpret_phase(9, 2026, 3, constant)
-        before_read = _session(capsys, "read", keystrokes("02", "2026", constant, "24,9,9") + DISMISS)
+        before_read = _session(capsys, "read", keystrokes("02", "2026", constant, "24,9,9", "") + DISMISS)
         before_interpret = _session(capsys, "interpret", keystrokes("02", "2026", "3", constant, "9") + DISMISS)
 
         monkeypatch.setattr(weak_constants, "COMMON_WEAK_CONSTANTS", COMMON_WEAK_CONSTANTS | {CAFE_COMPOSED})
         after_body = interpret_phase(9, 2026, 3, constant)
-        after_read_backend = FakeTerminalBackend(keys=keystrokes("02", "2026", constant, "24,9,9") + DISMISS)
+        after_read_backend = FakeTerminalBackend(keys=keystrokes("02", "2026", constant, "24,9,9", "") + DISMISS)
         after_interpret_backend = FakeTerminalBackend(keys=keystrokes("02", "2026", "3", constant, "9") + DISMISS)
         with ProtectedTerminal(after_read_backend) as terminal:
             run_read(terminal)
@@ -212,8 +212,8 @@ class TestReadingIgnoresWeakList:
             run_interpret(terminal)
 
         expected_read_screen = (
-            "Orbital model: 02\nEpoch: 2026\nGravitational constant: \nPhases for epoch 2026: 24,9,9\n"
-            + _results('Epoch 2026    "cat"')
+            "Orbital model: 02\nEpoch: 2026\nGravitational constant: \n"
+            "Phases for epoch 2026: 24,9,9\nPhases for epoch 2027: \n" + _results('Epoch 2026    "cat"')
         )
         expected_interpret_screen = (
             "Orbital model: 02\nEpoch: 2026\nCycle: 3\nGravitational constant: \nPhase: 9\n"
