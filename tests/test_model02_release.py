@@ -346,7 +346,7 @@ class TestCrossPlatformSessionsRelease:
     def test_chart_session_lists_reference_dates_without_disclosure(
         self, capsys: pytest.CaptureFixture[str], real_argon2_calls: list[Argon2Call]
     ) -> None:
-        keys = keystrokes("02", "2026", CAFE_NFC, CAFE_NFC, "cat", "")
+        keys = keystrokes("02", "2026", CAFE_NFC, CAFE_NFC, "cat", "", "")
 
         status, screen, outside, on_alt, hidden = _run_fake_cli("chart", capsys, keys)
 

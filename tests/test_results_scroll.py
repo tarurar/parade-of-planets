@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -14,9 +15,13 @@ from parade.session import run_read, show_observation_results
 from parade.terminal import ProtectedTerminal, WindowsTerminalBackend
 from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FOCUS_EVENT, ConsoleEvent, FakeKernel32, key_event
 from tests.fake_terminal import ALTERNATE_SCREEN_LOST, HIDDEN_INPUT_LOST, FakeTerminalBackend, keystrokes
-from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal, termios
 from tests.test_cli import ENTRY_POINTS
 from tests.test_observatory import CAFE_UNDER_STARS
+
+if sys.platform != "win32":
+    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal, termios
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
 SHELL = "observer@fictional-observatory:~$ "
 
@@ -424,6 +429,7 @@ def parade(request: pytest.FixtureRequest) -> list[str]:
     return ENTRY_POINTS[request.param]()
 
 
+@posix_only
 class TestPosixPtyScrolling:
     def test_scrolls_real_reference_series_within_sized_alternate_screen(
         self, tmp_path: Path, parade: list[str]
