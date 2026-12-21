@@ -107,6 +107,12 @@ March        9
 Press Enter to exit
 ```
 
+Unused cycles remain unlisted and no calendar grid is shown in the
+terminal. Press Enter on an empty constellation line to end input
+without creating a chart. With the same constant in epoch `2027`,
+charting `cat` lists `January     16`, `February    25` and
+`March        4`.
+
 ### Read a chart
 
 ```bash
@@ -184,6 +190,7 @@ from parade import chart_constellation, interpret_phase, observe_phase, read_con
 
 # Fictional reference observation under orbital model 02.
 chart_constellation("cat", 2026, "café under stars")  # [(1, 24), (2, 9), (3, 9)]
+chart_constellation("cat", 2027, "café under stars")  # [(1, 16), (2, 25), (3, 4)]
 read_constellation_chart([24, 9, 9], 2026, "café under stars")  # "cat"
 observe_phase("c", 2026, 1, "café under stars")  # 24
 interpret_phase(9, 2026, 3, "café under stars")  # "t"
