@@ -66,6 +66,7 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
             ("Gravitational constant: ", CONSTANT),
             ("Confirm gravitational constant: ", CONSTANT),
             ("Constellation for epoch 2026: ", "cat"),
+            ("Copy check (enter copied phases, or press Enter to skip): ", ""),
             ("Constellation for epoch 2027: ", ""),
         ],
         EPOCH_REMINDER + "Orbital model: 02\n"
@@ -77,6 +78,7 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
         "January     24\n"
         "February     9\n"
         "March        9\n"
+        "Copy check (enter copied phases, or press Enter to skip): \n"
         "Constellation for epoch 2027: \n",
     ),
     "read": (
@@ -106,6 +108,7 @@ VIEWING_OBSERVATIONS: dict[str, tuple[Entries, str]] = {
             ("Gravitational constant: ", CONSTANT),
             ("Confirm gravitational constant: ", CONSTANT),
             ("Constellation for epoch 9999: ", "c"),
+            ("Copy check (enter copied phases, or press Enter to skip): ", ""),
         ],
         EPOCH_REMINDER + "Orbital model: 02\n"
         "Epoch: 9999\n"
@@ -113,7 +116,8 @@ VIEWING_OBSERVATIONS: dict[str, tuple[Entries, str]] = {
         "Confirm gravitational constant: \n"
         "Constellation for epoch 9999: \n"
         "Epoch 9999    Orbital model 02\n"
-        "January     11\n" + RESULTS_FOOTER,
+        "January     11\n"
+        "Copy check (enter copied phases, or press Enter to skip): \n" + RESULTS_FOOTER,
     ),
 }
 COMMANDS = list(OBSERVATIONS)
@@ -182,7 +186,10 @@ def _results(transcript: str) -> str:
 def _calculated_before(command: str, prompt: str) -> list[int]:
     if command == "read" and prompt == "Phases for epoch 2027: ":
         return [2026]
-    if command == "chart" and prompt == "Constellation for epoch 2027: ":
+    if command == "chart" and prompt in (
+        "Copy check (enter copied phases, or press Enter to skip): ",
+        "Constellation for epoch 2027: ",
+    ):
         return [2026]
     return []
 
@@ -243,7 +250,7 @@ class TestLossDuringCalculation:
         assert outcome.stderr == LOST_MESSAGES[loss]
         assert outcome.stdout == ""
         after_calculation = "Phases for epoch 2027: \n" if command == "read" else ""
-        expected_keys = ["ENTER", "ENTER"] if command in ("chart", "read") else ["ENTER"]
+        expected_keys = {"chart": ["ENTER", "ENTER", "ENTER"], "read": ["ENTER", "ENTER"]}.get(command, ["ENTER"])
         assert backend.screen == transcript.removesuffix(after_calculation + _results(transcript))
         assert backend.erasures == 0
         assert backend.normal_screen == ""

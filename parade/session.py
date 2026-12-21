@@ -53,6 +53,8 @@ _ENTER_PHASES = (
 )
 _CONSTANTS_DIFFER = "Gravitational constants do not match. Enter both again."
 _EPOCH_REMINDER = "Use a different epoch for each new constellation observed with the same gravitational constant."
+_COPY_CHECK_PROMPT = "Copy check (enter copied phases, or press Enter to skip): "
+_COPY_CHECK_PASSED = "Copy check passed."
 
 
 def run_observe(terminal: ProtectedTerminal) -> None:
@@ -90,6 +92,7 @@ def run_chart(terminal: ProtectedTerminal) -> None:
             return
         chart = chart_constellation(constellation, epoch, constant, orbital_model=model)
         _write_chart(terminal, epoch, model, chart)
+        _check_copied_chart(terminal, chart)
         if epoch == MAX_EPOCH:
             terminal.write_line()
             terminal.wait_for_enter("Press Enter to exit")
@@ -102,6 +105,58 @@ def _write_chart(terminal: ProtectedTerminal, epoch: int, model: str, chart: Seq
     terminal.write_line(f"Epoch {epoch:04d}    Orbital model {model}")
     for cycle, phase in chart:
         terminal.write_line(f"{MONTHS[cycle - 1]:<12}{phase:>2}")
+
+
+def _check_copied_chart(terminal: ProtectedTerminal, chart: Sequence[tuple[int, int]]) -> None:
+    """Optionally compare hand-copied phases against one epoch's chart without retaining them."""
+    while True:
+        entry = terminal.read_visible_line(_COPY_CHECK_PROMPT)
+        if not entry:
+            return
+        discrepancies = _copy_check_discrepancies(entry, chart)
+        if not discrepancies:
+            terminal.write_line(_COPY_CHECK_PASSED)
+            return
+        for message in discrepancies:
+            terminal.write_line(message)
+
+
+def _copy_check_discrepancies(entry: str, chart: Sequence[tuple[int, int]]) -> list[str]:
+    """Return safe discrepancy messages for a hand-copied phase line, or an empty list on match."""
+    fields = entry.split(",")
+    if len(fields) != len(chart):
+        return [_copy_check_count_message(len(chart), len(fields))]
+    messages: list[str] = []
+    for (cycle, expected), field in zip(chart, fields, strict=True):
+        message = _compare_copied_phase(cycle, expected, field)
+        if message is not None:
+            messages.append(message)
+    return messages
+
+
+def _copy_check_count_message(expected: int, entered: int) -> str:
+    """Describe a missing or extra cycle count without echoing the entered line."""
+    unit = "phase" if expected == 1 else "phases"
+    if entered < expected:
+        missing = ", ".join(MONTHS[index] for index in range(entered, expected))
+        return f"Expected {expected} {unit}, entered {entered}. Missing {missing}."
+    if entered <= MAX_CYCLE:
+        extra = ", ".join(MONTHS[index] for index in range(expected, entered))
+        return f"Expected {expected} {unit}, entered {entered}. Extra {extra}."
+    return f"Expected {expected} {unit}, entered {entered}. Too many cycles entered."
+
+
+def _compare_copied_phase(cycle: int, expected: int, field: str) -> str | None:
+    """Compare one copied day against its expected phase without echoing non-numeric text."""
+    month = MONTHS[cycle - 1]
+    if not field:
+        return f"Invalid entry in {month}: empty entry."
+    entered = _whole_number(field)
+    if entered == 0:
+        return f"Invalid entry in {month}: enter a day number."
+    if entered != expected:
+        return f"Mismatch in {month}: expected {expected}, entered {entered}."
+    return None
 
 
 def run_read(terminal: ProtectedTerminal) -> None:

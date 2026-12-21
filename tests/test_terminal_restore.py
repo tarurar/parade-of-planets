@@ -51,6 +51,7 @@ TYPEAHEAD = "fictional-typeahead-42"
 OBSERVATION_CANCELLED = "Observation cancelled.\n"
 UNEXPECTED_FAILURE = "Unexpected failure. The observatory stopped.\n"
 HIDDEN_INPUT_LOST = "Hidden input lost during observation. Session stopped.\n"
+COPY_CHECK_PROMPT = "Copy check (enter copied phases, or press Enter to skip): "
 RESULTS_FOOTER = "\nPress Enter to exit"
 RESTORED = ["enter", "hide", "restore", "leave"]
 
@@ -60,13 +61,13 @@ BREAK = "BREAK"
 ENTRIES = {
     "observe": ["02", "2026", "1", CONSTANT, CONSTANT, "c"],
     "interpret": ["02", "2026", "3", CONSTANT, "9"],
-    "chart": ["02", "2026", CONSTANT, CONSTANT, "cat", ""],
+    "chart": ["02", "2026", CONSTANT, CONSTANT, "cat", "", ""],
     "read": ["02", "2026", CONSTANT, "24,9,9", ""],
 }
 COMMANDS = list(ENTRIES)
 
 # "uat" at the epoch and constant of the reference chart "cat": u is January 31 in the reference observations.
-LATER_CHART = ["02", "2026", CONSTANT, CONSTANT, "uat", ""]
+LATER_CHART = ["02", "2026", CONSTANT, CONSTANT, "uat", "", ""]
 LATER_CHART_SCREEN = (
     EPOCH_REMINDER + "Orbital model: 02\n"
     "Epoch: 2026\n"
@@ -77,6 +78,7 @@ LATER_CHART_SCREEN = (
     "January     31\n"
     "February     9\n"
     "March        9\n"
+    f"{COPY_CHECK_PROMPT}\n"
     "Constellation for epoch 2027: \n"
 )
 
@@ -413,7 +415,7 @@ def _submitted(prompts: list[str], entries: list[str]) -> Entries:
 
 
 CHART_UNTIL_THE_CONSTANT = [*_submitted(CHART_PROMPTS[:2], ENTRIES["chart"][:2]), (CHART_PROMPTS[2], CONSTANT[:8])]
-CHART_CAT = _submitted(CHART_PROMPTS, ENTRIES["chart"][:-1])
+CHART_CAT = _submitted(CHART_PROMPTS, ENTRIES["chart"][:-2])
 
 
 def _dismiss(session: TerminalSession) -> None:
@@ -422,6 +424,8 @@ def _dismiss(session: TerminalSession) -> None:
 
 
 def _end_chart(session: TerminalSession) -> None:
+    session.wait_for(_shows(COPY_CHECK_PROMPT))
+    session.type("\r")
     session.wait_for(_shows("Constellation for epoch 2027: "))
     session.type("\r")
 
@@ -439,7 +443,7 @@ def _terminate(session: TerminalSession) -> None:
 
 
 def _terminate_reading(session: TerminalSession) -> None:
-    session.wait_for(_shows("Constellation for epoch 2027: "))
+    session.wait_for(_shows(COPY_CHECK_PROMPT))
     _terminate(session)
 
 
@@ -530,7 +534,7 @@ class TestLaterProcess:
         workspace = _workspace(tmp_path)
         _run([*argv, "chart"], workspace, entries, end)
 
-        later = _run([*MODULE_PARADE, "chart"], workspace, _submitted(CHART_PROMPTS, LATER_CHART[:-1]), _end_chart)
+        later = _run([*MODULE_PARADE, "chart"], workspace, _submitted(CHART_PROMPTS, LATER_CHART[:-2]), _end_chart)
 
         assert later.status == 0
         assert later.terminal.alternate_screen == LATER_CHART_SCREEN

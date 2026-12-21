@@ -77,10 +77,13 @@ parade chart
 
 Enter the orbital model printed on the ephemeris, the starting epoch,
 the gravitational constant, its confirmation and one constellation per
-consecutive epoch without specifying a count in advance. Typing `02`,
-`2026`, `café under stars` twice, `cat` for 2026, `cat` for 2027 and an
-empty line at 2028 leaves this on the alternate screen, with the
-constant, confirmation and constellations hidden:
+consecutive epoch without specifying a count in advance. After each
+epoch's list, optionally reenter the dates copied onto paper to check
+your transcription, or press Enter on an empty line to skip. Typing
+`02`, `2026`, `café under stars` twice, `cat` for 2026 with a copy check
+of `24,9,10` corrected to `24,9,9`, `cat` for 2027 with the copy check
+skipped, and an empty line at 2028 leaves this on the alternate screen,
+with the constant, confirmation and constellations hidden:
 
 ```text
 Use a different epoch for each new constellation observed with the same gravitational constant.
@@ -93,11 +96,16 @@ Epoch 2026    Orbital model 02
 January     24
 February     9
 March        9
+Copy check (enter copied phases, or press Enter to skip): 24,9,10
+Mismatch in March: expected 9, entered 10.
+Copy check (enter copied phases, or press Enter to skip): 24,9,9
+Copy check passed.
 Constellation for epoch 2027:
 Epoch 2027    Orbital model 02
 January     16
 February    25
 March        4
+Copy check (enter copied phases, or press Enter to skip):
 Constellation for epoch 2028:
 ```
 
@@ -107,12 +115,18 @@ record of earlier epochs, so it cannot tell whether an epoch was used
 before. `interpret` and `read` never show it.
 
 Each accepted constellation displays that epoch's phases directly on the
-active alternate screen and advances one year, starting the next chart
-in January. Unused cycles remain unlisted and no calendar grid is shown
-in the terminal. An invalid constellation retries the same epoch without
-repeating the reminder or losing earlier charts. Press Enter on an empty
-constellation line to stop without consuming that epoch, or finish at
-epoch `9999`, which waits for `Press Enter to exit` without wrapping.
+active alternate screen and offers the optional copy check before
+advancing one year, starting the next chart in January. Unused cycles
+remain unlisted and no calendar grid is shown in the terminal. For a
+copy-check mismatch, the observatory identifies each differing cycle
+with both the expected day and the entered day so you can correct the
+paper chart and reenter it or press Enter to skip; no comparison data is
+kept after advancing or ending the session, and the check is not proof
+about a later reading. An invalid constellation retries the same epoch
+without repeating the reminder or losing earlier charts. Press Enter on
+an empty constellation line to stop without consuming that epoch, or
+finish at epoch `9999`, which waits for `Press Enter to exit` without
+wrapping.
 
 ### Read a chart
 

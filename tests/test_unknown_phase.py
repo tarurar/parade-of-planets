@@ -275,7 +275,7 @@ class TestRejectsQuestionMarkAsBody:
     def test_run_chart_rejects_question_mark_before_argon2(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]], constellation: str
     ) -> None:
-        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, constellation, "cat", "")
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, constellation, "cat", "", "")
 
         screen, output = _run_session(capsys, run_chart, keys)
 
@@ -285,6 +285,7 @@ class TestRejectsQuestionMarkAsBody:
             f"Constellation for epoch 2026: \n{CONSTELLATION_CORRECTION}Constellation for epoch 2026: \n"
             "Epoch 2026    Orbital model 02\n"
             "January     24\nFebruary     9\nMarch        9\n"
+            "Copy check (enter copied phases, or press Enter to skip): \n"
             "Constellation for epoch 2027: \n"
         )
         assert "?" not in CONSTELLATION_CORRECTION
