@@ -42,6 +42,7 @@ from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026, CAFE
 
 SHELL = "observer@fictional-observatory:~$ "
 CONSTELLATION_CORRECTION = "Enter one to twelve celestial bodies: lowercase letters from a to z, or spaces for voids.\n"
+COPY_CHECK_PROMPT = "Copy check (enter copied phases, or press Enter to skip): "
 SENTINEL = "sentinel!99"
 
 REFERENCE_2026_PHASES = [(1, 24), (2, 9), (3, 9)]
@@ -269,7 +270,7 @@ class TestRunChartSession:
     def test_single_body_lists_only_january_without_calendar_grid(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]], body: str, expected_row: str
     ) -> None:
-        keys = keystrokes("2", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, body, "")
+        keys = keystrokes("2", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, body, "", "")
 
         outcome = _run_chart_cli(capsys, keys)
 
@@ -279,6 +280,7 @@ class TestRunChartSession:
             "Gravitational constant: \nConfirm gravitational constant: \n"
             "Constellation for epoch 2026: \n"
             f"Epoch 2026    Orbital model 02\n{expected_row}\n"
+            f"{COPY_CHECK_PROMPT}\n"
             "Constellation for epoch 2027: \n"
         )
         for month in MONTHS[1:]:
@@ -292,13 +294,13 @@ class TestRunChartSession:
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]]
     ) -> None:
         constellation = "abcdefghijkl"
-        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, constellation, "")
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, constellation, "", "")
 
         outcome = _run_chart_cli(capsys, keys)
 
         assert outcome.status == 0
         results_body = outcome.screen.split("Constellation for epoch 2026: \n", 1)[1].split(
-            "\nConstellation for epoch 2027: \n", 1
+            f"\n{COPY_CHECK_PROMPT}\nConstellation for epoch 2027: \n", 1
         )[0]
         lines = results_body.splitlines()
         assert lines[0] == "Epoch 2026    Orbital model 02"
@@ -393,6 +395,7 @@ class TestChartAtTheTerminal:
             ("Gravitational constant: ", CAFE_UNDER_STARS),
             ("Confirm gravitational constant: ", CAFE_UNDER_STARS),
             (f"Constellation for epoch {epoch}: ", "cat"),
+            (COPY_CHECK_PROMPT, ""),
         ]
 
         next_prompt = f"Constellation for epoch {int(epoch) + 1:04d}: "
@@ -408,7 +411,7 @@ class TestChartAtTheTerminal:
             EPOCH_REMINDER + f"Orbital model: {model}\nEpoch: {epoch}\n"
             "Gravitational constant: \nConfirm gravitational constant: \n"
             f"Constellation for epoch {epoch}: \n"
-            f"Epoch {epoch}    Orbital model 02\n{chart_rows}{next_prompt}\n"
+            f"Epoch {epoch}    Orbital model 02\n{chart_rows}{COPY_CHECK_PROMPT}\n{next_prompt}\n"
         )
         for unused_month in MONTHS[3:]:
             assert unused_month not in terminal.alternate_screen
@@ -435,6 +438,7 @@ class TestChartAtTheTerminal:
             ("Confirm gravitational constant: ", CAFE_UNDER_STARS),
             *[("Constellation for epoch 2026: ", bad) for bad in rejected],
             ("Constellation for epoch 2026: ", "cat"),
+            (COPY_CHECK_PROMPT, ""),
         ]
 
         with TerminalSession([*parade_command, "chart"], terminal, cwd=workspace, env=_environment(workspace)) as sess:
@@ -451,6 +455,7 @@ class TestChartAtTheTerminal:
             + expected_retries
             + "Constellation for epoch 2026: \n"
             + "Epoch 2026    Orbital model 02\nJanuary     24\nFebruary     9\nMarch        9\n"
+            + f"{COPY_CHECK_PROMPT}\n"
             + "Constellation for epoch 2027: \n"
         )
         for bad in rejected:

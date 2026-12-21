@@ -27,6 +27,7 @@ CONSTELLATION_CORRECTION = "Enter one to twelve celestial bodies: lowercase lett
 PHASES_CORRECTION = (
     "A chart holds at most 12 positions. Enter one to twelve marked days separated by commas, such as 24,9,9.\n"
 )
+COPY_CHECK_PROMPT = "Copy check (enter copied phases, or press Enter to skip): "
 RESULTS_FOOTER = "\nPress Enter to exit"
 DISMISS = ["ENTER"]
 
@@ -145,7 +146,7 @@ class TestInterpret:
 @pytest.mark.usefixtures("epoch_calculations")
 class TestChart:
     def test_lists_one_phase_per_cycle(self, capsys):
-        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "")
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "", "")
 
         session = _session(capsys, "chart", keys)
 
@@ -160,18 +161,19 @@ class TestChart:
             "January     24\n"
             "February     9\n"
             "March        9\n"
+            f"{COPY_CHECK_PROMPT}\n"
             "Constellation for epoch 2027: \n"
         )
 
     @pytest.mark.parametrize("entry", ["abcdefghijklm", "Cat", "c?t", "c-t"])
     def test_another_entry_is_requested_for_an_invalid_constellation(self, capsys, epoch_calculations, entry):
-        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, entry, "cat", "")
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, entry, "cat", "", "")
 
         session = _session(capsys, "chart", keys)
 
         prompt = "Constellation for epoch 2026: \n"
         assert prompt + CONSTELLATION_CORRECTION + prompt in session.screen
-        assert session.screen.endswith("March        9\nConstellation for epoch 2027: \n")
+        assert session.screen.endswith(f"March        9\n{COPY_CHECK_PROMPT}\nConstellation for epoch 2027: \n")
         assert epoch_calculations == [2026]
 
     def test_empty_line_ends_without_a_chart(self, capsys, epoch_calculations):
@@ -277,7 +279,7 @@ class TestPrivacy:
         [
             ("observe", ["02", "2026", "1", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c"]),
             ("interpret", ["02", "2026", "3", CAFE_UNDER_STARS, "9"]),
-            ("chart", ["02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", ""]),
+            ("chart", ["02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "", ""]),
             ("read", ["02", "2026", CAFE_UNDER_STARS, "24,9,9", ""]),
         ],
     )
@@ -298,7 +300,7 @@ class TestPrivacy:
         entries = {
             "observe": ["02", "2026", "1", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c"],
             "interpret": ["02", "2026", "3", CAFE_UNDER_STARS, "9"],
-            "chart": ["02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", ""],
+            "chart": ["02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "", ""],
             "read": ["02", "2026", CAFE_UNDER_STARS, "24,9,9", ""],
         }[command]
 

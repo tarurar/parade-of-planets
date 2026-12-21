@@ -30,6 +30,7 @@ from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
 SHELL = "observer@fictional-observatory:~$ "
 RESULTS_FOOTER = "\nPress Enter to exit"
 CONSTELLATION_CORRECTION = "Enter one to twelve celestial bodies: lowercase letters from a to z, or spaces for voids.\n"
+COPY_CHECK_PROMPT = "Copy check (enter copied phases, or press Enter to skip): "
 
 
 def _run_chart(capsys: pytest.CaptureFixture[str], keys: list[str]) -> tuple[str, str, FakeTerminalBackend]:
@@ -90,7 +91,7 @@ def _type_entries(session: TerminalSession, entries: list[tuple[str, str]]) -> i
 
 class TestReferenceSeries:
     def test_charts_2026_and_2027_cat_then_ends_on_empty_line(self, capsys: pytest.CaptureFixture[str]) -> None:
-        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "cat", "")
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "", "cat", "", "")
 
         screen, output, backend = _run_chart(capsys, keys)
         standalone_2027 = chart_constellation("cat", 2027, CAFE_UNDER_STARS, orbital_model="02")
@@ -106,11 +107,13 @@ class TestReferenceSeries:
             "January     24\n"
             "February     9\n"
             "March        9\n"
+            f"{COPY_CHECK_PROMPT}\n"
             "Constellation for epoch 2027: \n"
             "Epoch 2027    Orbital model 02\n"
             "January     16\n"
             "February    25\n"
             "March        4\n"
+            f"{COPY_CHECK_PROMPT}\n"
             "Constellation for epoch 2028: \n"
         )
         assert screen.count(EPOCH_REMINDER) == 1
@@ -137,7 +140,9 @@ class TestReferenceSeries:
             ("Gravitational constant: ", CAFE_UNDER_STARS),
             ("Confirm gravitational constant: ", CAFE_UNDER_STARS),
             ("Constellation for epoch 2026: ", "cat"),
+            (COPY_CHECK_PROMPT, ""),
             ("Constellation for epoch 2027: ", "cat"),
+            (COPY_CHECK_PROMPT, ""),
         ]
 
         with TerminalSession([*parade, "chart"], terminal, cwd=workspace, env=_environment(workspace)) as session:
@@ -157,11 +162,13 @@ class TestReferenceSeries:
             "January     24\n"
             "February     9\n"
             "March        9\n"
+            f"{COPY_CHECK_PROMPT}\n"
             "Constellation for epoch 2027: \n"
             "Epoch 2027    Orbital model 02\n"
             "January     16\n"
             "February    25\n"
             "March        4\n"
+            f"{COPY_CHECK_PROMPT}\n"
             "Constellation for epoch 2028: \n"
         )
         assert terminal.alternate_screen.count(EPOCH_REMINDER) == 1
@@ -202,7 +209,7 @@ class TestSeriesFlowAndBoundaries:
     def test_stopping_after_one_chart_leaves_list_visible_above_next_epoch(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]]
     ) -> None:
-        keys = keystrokes("2", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "")
+        keys = keystrokes("2", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "", "")
 
         screen, output, _ = _run_chart(capsys, keys)
 
@@ -216,6 +223,7 @@ class TestSeriesFlowAndBoundaries:
             "January     24\n"
             "February     9\n"
             "March        9\n"
+            f"{COPY_CHECK_PROMPT}\n"
             "Constellation for epoch 2027: \n"
         )
         assert "Press Enter to exit" not in screen
@@ -225,7 +233,7 @@ class TestSeriesFlowAndBoundaries:
     def test_derives_each_accepted_epoch_independently(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]]
     ) -> None:
-        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "dog", "")
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "", "dog", "", "")
 
         screen, output, _ = _run_chart(capsys, keys)
 
@@ -249,7 +257,7 @@ class TestSeriesFlowAndBoundaries:
     def test_invalid_constellation_mid_series_retries_same_epoch_without_losing_prior_chart(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]], bad_entry: str
     ) -> None:
-        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", bad_entry, "dog", "")
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "", bad_entry, "dog", "", "")
 
         screen, output, _ = _run_chart(capsys, keys)
 
@@ -263,6 +271,7 @@ class TestSeriesFlowAndBoundaries:
             "January     24\n"
             "February     9\n"
             "March        9\n"
+            f"{COPY_CHECK_PROMPT}\n"
             f"Constellation for epoch 2027: \n{CONSTELLATION_CORRECTION}"
             "Constellation for epoch 2027: \n"
             "Epoch 2027    Orbital model 02\n"
@@ -281,7 +290,7 @@ class TestSeriesFlowAndBoundaries:
     def test_series_starting_at_9998_waits_for_enter_after_9999_without_wrapping(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]]
     ) -> None:
-        keys = [*keystrokes("02", "9998", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "a", "b"), "x", "SPACE", "ENTER"]
+        keys = [*keystrokes("02", "9998", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "a", "", "b", ""), "x", "SPACE", "ENTER"]
 
         screen, output, backend = _run_chart(capsys, keys)
 
@@ -301,7 +310,7 @@ class TestSeriesFlowAndBoundaries:
     def test_series_starting_at_9999_waits_for_enter_without_requesting_10000(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]]
     ) -> None:
-        keys = [*keystrokes("02", "9999", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c"), "x", "ENTER"]
+        keys = [*keystrokes("02", "9999", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c", ""), "x", "ENTER"]
 
         screen, output, backend = _run_chart(capsys, keys)
 
@@ -329,7 +338,7 @@ class TestNoRetainedHistory:
     def test_next_session_starts_empty_after_charting_a_series(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]]
     ) -> None:
-        first_keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "dog", "")
+        first_keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "", "dog", "", "")
         second_keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "")
 
         _run_chart(capsys, first_keys)
@@ -353,8 +362,8 @@ class TestNoRetainedHistory:
     def test_next_session_shows_only_its_own_epochs(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]]
     ) -> None:
-        first_keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "dog", "")
-        second_keys = keystrokes("02", "2030", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "a", "")
+        first_keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "", "dog", "", "")
+        second_keys = keystrokes("02", "2030", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "a", "", "")
 
         _run_chart(capsys, first_keys)
         second_screen, second_output, _ = _run_chart(capsys, second_keys)

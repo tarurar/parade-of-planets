@@ -144,12 +144,13 @@ class TestNewObservationPatterns:
 
 CHART_OPENING = EPOCH_REMINDER + "Orbital model: 02\nEpoch: 2026\n" + CONSTANT_PROMPT + WHITESPACE_ONLY + "\n" + PAIR
 CONSTELLATION_PROMPT = "Constellation for epoch 2026: \n"
+COPY_CHECK_PROMPT = "Copy check (enter copied phases, or press Enter to skip): \n"
 MONTH_ROW = re.compile(r"(\w+) +\d+")
 
 
 class TestVoidsAfterARefusedConstant:
     def test_single_void_is_charted(self, capsys, epoch_calculations):
-        keys = keystrokes("02", "2026", " " * 16, CAFE_COMPOSED, CAFE_COMPOSED, " ", "")
+        keys = keystrokes("02", "2026", " " * 16, CAFE_COMPOSED, CAFE_COMPOSED, " ", "", "")
 
         session = _session(capsys, "chart", keys)
 
@@ -157,12 +158,12 @@ class TestVoidsAfterARefusedConstant:
         assert session.screen == (
             CHART_OPENING
             + CONSTELLATION_PROMPT
-            + "Epoch 2026    Orbital model 02\nJanuary      1\nConstellation for epoch 2027: \n"
+            + f"Epoch 2026    Orbital model 02\nJanuary      1\n{COPY_CHECK_PROMPT}Constellation for epoch 2027: \n"
         )
         assert epoch_calculations == [(CAFE_BYTES, 2026)]
 
     def test_constellation_of_voids_is_charted_one_month_per_void(self, capsys, epoch_calculations):
-        keys = keystrokes("02", "2026", " " * 16, CAFE_COMPOSED, CAFE_COMPOSED, "   ", "")
+        keys = keystrokes("02", "2026", " " * 16, CAFE_COMPOSED, CAFE_COMPOSED, "   ", "", "")
 
         session = _session(capsys, "chart", keys)
 
@@ -171,7 +172,7 @@ class TestVoidsAfterARefusedConstant:
         assert CONSTELLATION_CORRECTION not in session.screen
         rows = (
             session.screen.split("Epoch 2026    Orbital model 02\n")[1]
-            .split("\nConstellation for epoch 2027: \n")[0]
+            .split(f"\n{COPY_CHECK_PROMPT}Constellation for epoch 2027: \n")[0]
             .splitlines()
         )
         assert [MONTH_ROW.fullmatch(row).group(1) for row in rows] == ["January", "February", "March"]

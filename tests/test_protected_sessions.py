@@ -96,6 +96,7 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
             ("Gravitational constant: ", CONSTANT),
             ("Confirm gravitational constant: ", CONSTANT),
             ("Constellation for epoch 2026: ", "cat"),
+            ("Copy check (enter copied phases, or press Enter to skip): ", ""),
             ("Constellation for epoch 2027: ", ""),
         ],
         EPOCH_REMINDER + "Orbital model: 02\n"
@@ -107,6 +108,7 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
         "January     24\n"
         "February     9\n"
         "March        9\n"
+        "Copy check (enter copied phases, or press Enter to skip): \n"
         "Constellation for epoch 2027: \n",
     ),
     "read": (

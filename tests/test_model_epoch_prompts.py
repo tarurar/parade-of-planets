@@ -51,8 +51,14 @@ REFERENCE_OBSERVATIONS: dict[str, tuple[list[str], list[str]]] = {
     "observe": (["1", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c"], ["Epoch 2026    Cycle 1    Phase 24"]),
     "interpret": (["3", CAFE_UNDER_STARS, "9"], ['Epoch 2026    Cycle 3    Phase 9    "t"']),
     "chart": (
-        [CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", ""],
-        ["Epoch 2026    Orbital model 02", "January     24", "February     9", "March        9"],
+        [CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "", ""],
+        [
+            "Epoch 2026    Orbital model 02",
+            "January     24",
+            "February     9",
+            "March        9",
+            "Copy check (enter copied phases, or press Enter to skip): ",
+        ],
     ),
     "read": ([CAFE_UNDER_STARS, "24,9,9", ""], ['Epoch 2026    "cat"']),
 }
@@ -132,7 +138,7 @@ def _boundary_entries(command: str, epoch: int) -> tuple[list[str], str]:
         "observe": (["1", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c"], f"Epoch {epoch:04d}    Cycle 1    Phase "),
         "interpret": (["1", CAFE_UNDER_STARS, day], f'Epoch {epoch:04d}    Cycle 1    Phase {day}    "'),
         "chart": (
-            [CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", *([""] if epoch < 9999 else [])],
+            [CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", "", *([""] if epoch < 9999 else [])],
             f"Epoch {epoch:04d}    Orbital model 02\nJanuary     ",
         ),
         "read": ([CAFE_UNDER_STARS, day, *([""] if epoch < 9999 else [])], f'Epoch {epoch:04d}    "'),

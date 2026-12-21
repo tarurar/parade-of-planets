@@ -96,13 +96,14 @@ CREATIONS = [
     Creation(
         "chart",
         ["02", "2026"],
-        ["cat", ""],
+        ["cat", "", ""],
         EPOCH_REMINDER + "Orbital model: 02\nEpoch: 2026\n",
         "Constellation for epoch 2026: \n"
         "Epoch 2026    Orbital model 02\n"
         "January     24\n"
         "February     9\n"
         "March        9\n"
+        "Copy check (enter copied phases, or press Enter to skip): \n"
         "Constellation for epoch 2027: \n",
     ),
 ]

@@ -33,6 +33,7 @@ from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026, CAFE
 SHELL = "observer@fictional-observatory:~$ "
 RESULTS_FOOTER = "\nPress Enter to exit"
 CONSTELLATION_CORRECTION = "Enter one to twelve celestial bodies: lowercase letters from a to z, or spaces for voids.\n"
+COPY_CHECK_PROMPT = "Copy check (enter copied phases, or press Enter to skip): "
 
 # Fixed reference observations from docs/orbital-model-02.md.
 REFERENCE_2026_SINGLE_VOID_DAYS = [1]
@@ -259,7 +260,7 @@ class TestVoidSessionsFakeTerminal:
         constellation: str,
         expected_days: list[int],
     ) -> None:
-        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, constellation, "")
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, constellation, "", "")
 
         outcome = _run_cli("chart", capsys, keys)
 
@@ -270,6 +271,7 @@ class TestVoidSessionsFakeTerminal:
             + "Gravitational constant: \nConfirm gravitational constant: \n"
             + "Constellation for epoch 2026: \n"
             + _chart_output("2026", "02", expected_days)
+            + f"{COPY_CHECK_PROMPT}\n"
             + "Constellation for epoch 2027: \n"
         )
         for unused_month in MONTHS[len(expected_days) :]:
@@ -291,7 +293,7 @@ class TestVoidSessionsFakeTerminal:
     def test_run_chart_rejects_thirteen_voids_then_accepts_single_void(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]]
     ) -> None:
-        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, " " * 13, " ", "")
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, " " * 13, " ", "", "")
 
         outcome = _run_cli("chart", capsys, keys)
 
@@ -303,6 +305,7 @@ class TestVoidSessionsFakeTerminal:
             + f"Constellation for epoch 2026: \n{CONSTELLATION_CORRECTION}"
             + "Constellation for epoch 2026: \n"
             + _chart_output("2026", "02", [1])
+            + f"{COPY_CHECK_PROMPT}\n"
             + "Constellation for epoch 2027: \n"
         )
         assert outcome.output == ""
@@ -340,13 +343,14 @@ class TestVoidSessionsFakeTerminal:
             "b",
             "ENTER",
             "ENTER",
+            "ENTER",
         ]
 
         outcome = _run_cli("chart", capsys, keys)
 
         assert outcome.status == 0
         assert outcome.screen.endswith(
-            _chart_output("2026", "02", [11, 27, 28, 30]) + "Constellation for epoch 2027: \n"
+            _chart_output("2026", "02", [11, 27, 28, 30]) + f"{COPY_CHECK_PROMPT}\nConstellation for epoch 2027: \n"
         )
         assert epoch_key_spy == [(CAFE_UNDER_STARS.encode(), 2026)]
 
@@ -482,6 +486,7 @@ class TestVoidsAtTheTerminal:
             ("Gravitational constant: ", CAFE_UNDER_STARS),
             ("Confirm gravitational constant: ", CAFE_UNDER_STARS),
             (f"Constellation for epoch {epoch}: ", constellation),
+            (COPY_CHECK_PROMPT, ""),
         ]
 
         next_prompt = f"Constellation for epoch {int(epoch) + 1:04d}: "
@@ -498,6 +503,7 @@ class TestVoidsAtTheTerminal:
             + "Gravitational constant: \nConfirm gravitational constant: \n"
             + f"Constellation for epoch {epoch}: \n"
             + _chart_output(epoch, "02", expected_days)
+            + f"{COPY_CHECK_PROMPT}\n"
             + f"{next_prompt}\n"
         )
         for unused_month in MONTHS[len(expected_days) :]:
