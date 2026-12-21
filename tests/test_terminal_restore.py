@@ -38,6 +38,7 @@ if sys.platform != "win32":
         TerminalDevice,
         TerminalSession,
         VirtualTerminal,
+        assert_protected_requests,
         termios,
     )
     from tests.test_posix_terminal import _turn_on
@@ -104,11 +105,11 @@ class _InterruptibleBackend(FakeTerminalBackend):
     The key ``BREAK`` stands for a fault whose message carries private text.
     """
 
-    def read_key(self) -> str:
-        key = super().read_key()
+    def read_key(self, timeout: float | None = None) -> str | None:
+        key = super().read_key(timeout)
         if key == TERMINATE:
             signal.raise_signal(signal.SIGTERM)
-            return super().read_key()
+            return super().read_key(timeout)
         if key == BREAK:
             raise RuntimeError(f"{SENTINEL}: {CONSTANT}")
         return key
@@ -140,9 +141,11 @@ def epoch_calculations(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 def termination_requests() -> Iterator[list[int]]:
     """Record termination requests reaching the handler in place before the observatory, instead of ending pytest."""
     requests: list[int] = []
-    previous = signal.signal(signal.SIGTERM, lambda signum, frame: requests.append(signum))
+    signals = [sig for name in ("SIGTERM", "SIGHUP") if (sig := getattr(signal, name, None)) is not None]
+    previous = {sig: signal.signal(sig, lambda signum, frame: requests.append(signum)) for sig in signals}
     yield requests
-    signal.signal(signal.SIGTERM, previous)
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
 
 
 def _fail(normalized_constant_bytes: bytes, epoch: int, **kwargs: object) -> bytes:
@@ -251,6 +254,30 @@ class TestTerminationRequest:
 
         assert termination_requests == [signal.SIGTERM]
 
+    @posix_only
+    def test_sighup_restores_the_terminal_and_returns_129(self, capsys, termination_requests):
+        class _HangupBackend(FakeTerminalBackend):
+            def read_key(self, timeout: float | None = None) -> str | None:
+                signal.raise_signal(signal.SIGHUP)
+                return super().read_key(timeout)
+
+            def leave_alternate_screen(self) -> None:
+                signal.raise_signal(signal.SIGTERM)
+                super().leave_alternate_screen()
+
+        backend = _HangupBackend(keys=keystrokes(*ENTRIES["interpret"]))
+
+        ended = _end(capsys, "interpret", backend)
+
+        assert ended.status == 128 + signal.SIGHUP
+        assert ended.stderr == OBSERVATION_CANCELLED
+        assert backend.requests == RESTORED
+        assert not backend.on_alternate_screen
+        assert not backend.input_hidden
+        assert termination_requests == []
+        signal.raise_signal(signal.SIGHUP)
+        assert termination_requests == [signal.SIGHUP]
+
 
 @pytest.mark.usefixtures("epoch_calculations")
 class TestFailedRestoration:
@@ -279,6 +306,36 @@ class TestFailedRestoration:
         assert ended.stderr == UNEXPECTED_FAILURE
         assert backend.requests == RESTORED
         assert not backend.input_hidden
+
+    @pytest.mark.parametrize(
+        "flag",
+        ["flushes_input", "restores_input_mode", "closes_handles", "restores_active_buffer"],
+    )
+    def test_windows_cleanup_failure_reports_safe_diagnostic_and_finishes_other_steps(self, capsys, flag):
+        console = FakeKernel32(
+            typed="".join(f"{entry}\r" for entry in ENTRIES["read"]) + "\r",
+            **{flag: False},
+        )
+
+        status = main(["read"], terminal=lambda: WindowsTerminalBackend(console))
+
+        captured = capsys.readouterr()
+        assert status == 1
+        assert captured.out == ""
+        assert captured.err == UNEXPECTED_FAILURE
+        assert console.flush_attempts == 1
+        if flag == "flushes_input":
+            assert console.input_mode == DEFAULT_INPUT_MODE
+            assert console.shows_original_buffer
+        elif flag == "restores_input_mode":
+            assert console.unread == ""
+            assert console.shows_original_buffer
+        elif flag == "closes_handles":
+            assert console.shows_original_buffer
+            assert console.input_mode == DEFAULT_INPUT_MODE
+        else:
+            assert console.open_handles == set()
+            assert console.input_mode == DEFAULT_INPUT_MODE
 
 
 INTERPRET_TYPED = f"02\r2026\r3\r{CONSTANT}\r9\r"
@@ -311,7 +368,7 @@ class TestTypingLeftUnreadAtAPosixTerminal:
         assert unread == b""
         assert lflag & termios.ECHO
         assert lflag & termios.ICANON
-        assert terminal.alternate_screen_requests == _rechecked(terminal.alternate_screen_requests)
+        assert_protected_requests(terminal.alternate_screen_requests)
         assert terminal.normal_screen == ""
 
     @pytest.mark.parametrize(
@@ -332,7 +389,7 @@ class TestTypingLeftUnreadAtAPosixTerminal:
         assert unread == b""
         assert lflag & termios.ECHO
         assert lflag & termios.ICANON
-        assert terminal.alternate_screen_requests == _rechecked(terminal.alternate_screen_requests)
+        assert_protected_requests(terminal.alternate_screen_requests)
         assert terminal.normal_screen == ""
 
     def test_typing_after_hidden_input_is_lost_never_reaches_the_next_program(self, capsys):
@@ -408,6 +465,13 @@ CHART_PROMPTS = [
     "Constellation for epoch 2026: ",
 ]
 INTERPRET_PROMPTS = ["Orbital model: ", "Epoch: ", "Cycle: ", "Gravitational constant: ", "Phase: "]
+READ_PROMPTS = [
+    "Orbital model: ",
+    "Epoch: ",
+    "Gravitational constant: ",
+    "Phases for epoch 2026: ",
+    "Phases for epoch 2027: ",
+]
 
 
 def _submitted(prompts: list[str], entries: list[str]) -> Entries:
@@ -416,11 +480,7 @@ def _submitted(prompts: list[str], entries: list[str]) -> Entries:
 
 CHART_UNTIL_THE_CONSTANT = [*_submitted(CHART_PROMPTS[:2], ENTRIES["chart"][:2]), (CHART_PROMPTS[2], CONSTANT[:8])]
 CHART_CAT = _submitted(CHART_PROMPTS, ENTRIES["chart"][:-2])
-
-
-def _dismiss(session: TerminalSession) -> None:
-    session.wait_for(_shows(RESULTS_FOOTER))
-    session.type("\r")
+READ_CAT = _submitted(READ_PROMPTS, ENTRIES["read"])
 
 
 def _end_chart(session: TerminalSession) -> None:
@@ -442,8 +502,17 @@ def _terminate(session: TerminalSession) -> None:
     session.send_signal(signal.SIGTERM)
 
 
-def _terminate_reading(session: TerminalSession) -> None:
+def _hangup(session: TerminalSession) -> None:
+    session.send_signal(signal.SIGHUP)
+
+
+def _terminate_copy_check(session: TerminalSession) -> None:
     session.wait_for(_shows(COPY_CHECK_PROMPT))
+    _terminate(session)
+
+
+def _terminate_results(session: TerminalSession) -> None:
+    session.wait_for(_shows(RESULTS_FOOTER))
     _terminate(session)
 
 
@@ -475,8 +544,8 @@ def _run(argv: list[str], workspace: Path, entries: Entries, end: Ending) -> Run
 class TestRealTerminal:
     @pytest.mark.parametrize(
         ("end", "status"),
-        [(_ctrl_c, 130), (_ctrl_d, 130), (_terminate, 143)],
-        ids=["ctrl-c", "ctrl-d", "termination request"],
+        [(_ctrl_c, 130), (_ctrl_d, 130), (_terminate, 143), (_hangup, 129)],
+        ids=["ctrl-c", "ctrl-d", "termination request", "hangup"],
     )
     def test_cancelling_while_typing_the_constant_restores_the_terminal(self, tmp_path, end, status):
         workspace = _workspace(tmp_path)
@@ -485,7 +554,7 @@ class TestRealTerminal:
 
         assert run.status == status
         assert run.terminal.normal_screen == SHELL + OBSERVATION_CANCELLED
-        assert run.terminal.alternate_screen_requests == _rechecked(run.terminal.alternate_screen_requests)
+        assert_protected_requests(run.terminal.alternate_screen_requests)
         assert run.lflag & termios.ECHO
         assert run.lflag & termios.ICANON
         assert _files(workspace) == {}
@@ -493,11 +562,24 @@ class TestRealTerminal:
     def test_termination_request_while_the_reading_is_shown_restores_the_terminal(self, tmp_path):
         workspace = _workspace(tmp_path)
 
-        run = _run([*MODULE_PARADE, "chart"], workspace, CHART_CAT, _terminate_reading)
+        run = _run([*MODULE_PARADE, "read"], workspace, READ_CAT, _terminate_results)
+
+        assert run.status == 143
+        assert "Observation results" in run.terminal.alternate_screen
+        assert run.terminal.normal_screen == SHELL + OBSERVATION_CANCELLED
+        assert_protected_requests(run.terminal.alternate_screen_requests)
+        assert run.lflag & termios.ECHO
+        assert run.lflag & termios.ICANON
+        assert _files(workspace) == {}
+
+    def test_termination_request_while_chart_copy_check_is_shown_restores_the_terminal(self, tmp_path):
+        workspace = _workspace(tmp_path)
+
+        run = _run([*MODULE_PARADE, "chart"], workspace, CHART_CAT, _terminate_copy_check)
 
         assert run.status == 143
         assert run.terminal.normal_screen == SHELL + OBSERVATION_CANCELLED
-        assert run.terminal.alternate_screen_requests == _rechecked(run.terminal.alternate_screen_requests)
+        assert_protected_requests(run.terminal.alternate_screen_requests)
         assert run.lflag & termios.ECHO
         assert run.lflag & termios.ICANON
         assert _files(workspace) == {}
@@ -510,10 +592,28 @@ class TestRealTerminal:
 
         assert run.status == 1
         assert run.terminal.normal_screen == SHELL + UNEXPECTED_FAILURE
-        assert run.terminal.alternate_screen_requests == _rechecked(run.terminal.alternate_screen_requests)
+        assert_protected_requests(run.terminal.alternate_screen_requests)
         assert run.lflag & termios.ECHO
         assert run.lflag & termios.ICANON
         assert _files(workspace) == {}
+
+    def test_session_input_settings_detect_child_that_exits_without_restoring_echo(self, tmp_path):
+        argv = [
+            sys.executable,
+            "-c",
+            "import termios\n"
+            "s = termios.tcgetattr(0)\n"
+            "s[3] &= ~termios.ECHO\n"
+            "termios.tcsetattr(0, termios.TCSANOW, s)\n",
+        ]
+        terminal = VirtualTerminal("supported")
+
+        with TerminalSession(argv, terminal, cwd=tmp_path) as session:
+            status = session.wait()
+            lflag = session.input_settings()[3]
+
+        assert status == 0
+        assert not (lflag & termios.ECHO)
 
 
 @posix_only

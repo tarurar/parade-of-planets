@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from parade.errors import ProtectionLostError
+from parade.errors import HiddenInputRequiredError, InvalidTerminalInputError, ProtectionLostError
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal
 from tests.faulty_termios import FaultyTermios
 from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalDevice, VirtualTerminal, pty, termios
@@ -21,6 +21,7 @@ FAULTS = ["refused", "ignored", "unreadable", "unconfirmed"]
 ACTIVE_REPORT = b"\x1b[?1049;1$y"
 ALTERNATE_SCREEN_LOST = "Alternate screen lost during observation. Session stopped."
 HIDDEN_INPUT_LOST = "Hidden input lost during observation. Session stopped."
+INVALID_INPUT_MESSAGE = "Terminal input is not valid UTF-8. Check your terminal encoding and try again."
 
 
 def _backend(device: TerminalDevice) -> PosixTerminalBackend:
@@ -487,8 +488,53 @@ class TestReadKey:
             read = backend.read_key()
             rest = backend.read_key()
 
-        assert read == "UNKNOWN"
+        assert read == "INVALID_INPUT"
         assert rest == "x"
+
+    @pytest.mark.parametrize(
+        "typed",
+        [
+            pytest.param(b"\xc0\xafx", id="overlong-two-byte"),
+            pytest.param(b"\xe0\x80\xafx", id="overlong-three-byte"),
+            pytest.param(b"\xf5x", id="lead-above-utf8-range"),
+            pytest.param(b"\x80x", id="stray-continuation"),
+        ],
+    )
+    def test_other_malformed_utf8_sequences_return_invalid_input(self, typed):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            device.type(typed)
+            read = backend.read_key()
+
+        assert read == "INVALID_INPUT"
+
+    def test_read_key_returns_none_when_idle_past_timeout(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+
+            assert backend.read_key(timeout=0.05) is None
+
+    def test_split_utf8_survives_timeout_polls_without_dropping_bytes(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            device.type(b"\xc3")
+
+            first = backend.read_key(timeout=0.05)
+            device.type(b"\xa9")
+            second = backend.read_key(timeout=0.05)
+
+        assert first is None
+        assert second == "é"
+
+    def test_eof_mid_utf8_returns_invalid_input(self):
+        input_read, input_write = os.pipe()
+        os.write(input_write, b"\xc3")
+        os.close(input_write)
+
+        read = PosixTerminalBackend(input_read, input_read).read_key(timeout=0.1)
+
+        os.close(input_read)
+        assert read == "INVALID_INPUT"
 
     def test_ctrl_c_arrives_as_a_key_when_the_terminal_sends_no_signal(self):
         with TerminalDevice(VirtualTerminal()) as device:
@@ -790,7 +836,10 @@ class TestProtectedEntryDuringTheObservation:
         terminal = VirtualTerminal("supported", normal_screen=PROMPT)
 
         with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
-            echo_on = lambda: _turn_on(device.fd, termios.ECHO)  # noqa: E731
+
+            def echo_on() -> None:
+                _turn_on(device.fd, termios.ECHO)
+
             device.type_when_shown("Gravitational constant: ", f"{ENTRY}\r", first=echo_on)
             with pytest.raises(ProtectionLostError) as raised:
                 protected.read_hidden_line("Gravitational constant: ")
@@ -800,6 +849,148 @@ class TestProtectedEntryDuringTheObservation:
         assert unread == f"{ENTRY[1:]}\n".encode()
         assert terminal.alternate_screen == f"Gravitational constant: {ENTRY}\n"
         assert terminal.normal_screen == PROMPT
+
+    def test_echo_turned_on_while_idle_stops_without_waiting_for_a_key(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
+
+            def drop_echo() -> None:
+                time.sleep(0.05)
+                _turn_on(device.fd, termios.ECHO)
+
+            dropper = threading.Thread(target=drop_echo, daemon=True)
+            dropper.start()
+            started = time.monotonic()
+            with pytest.raises(ProtectionLostError) as raised:
+                protected.read_hidden_line("Gravitational constant: ")
+            elapsed = time.monotonic() - started
+            dropper.join()
+
+        assert str(raised.value) == HIDDEN_INPUT_LOST
+        assert elapsed < 1.0
+        assert terminal.alternate_screen == "Gravitational constant: "
+        assert terminal.normal_screen == PROMPT
+
+    def test_alternate_screen_dropped_while_idle_stops_without_waiting_for_a_key(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
+
+            def drop_screen() -> None:
+                time.sleep(0.05)
+                terminal.lose_alternate_screen()
+
+            dropper = threading.Thread(target=drop_screen, daemon=True)
+            dropper.start()
+            started = time.monotonic()
+            with pytest.raises(ProtectionLostError) as raised:
+                protected.read_visible_line("Epoch: ")
+            elapsed = time.monotonic() - started
+            dropper.join()
+
+        assert str(raised.value) == ALTERNATE_SCREEN_LOST
+        assert elapsed < 1.0
+        assert terminal.alternate_screen == "Epoch: "
+        assert terminal.normal_screen == PROMPT
+
+    def test_split_utf8_across_350ms_arrives_intact_in_hidden_entry(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
+
+            def type_split_phrase() -> None:
+                device.type(b"caf\xc3")
+                time.sleep(0.35)
+                device.type(b"\xa9 under stars\r")
+
+            typer = threading.Thread(target=type_split_phrase, daemon=True)
+            typer.start()
+            entry = protected.read_hidden_line("Gravitational constant: ")
+            typer.join()
+
+        assert entry == "café under stars"
+        assert terminal.alternate_screen == "Gravitational constant: \n"
+        assert terminal.normal_screen == PROMPT
+
+    @pytest.mark.parametrize("hidden", [True, False], ids=["hidden", "visible"])
+    def test_malformed_utf8_stops_entry_without_echoing_and_flushes_trailing_bytes(self, hidden):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            backend = _backend(device)
+            with pytest.raises(InvalidTerminalInputError) as raised, ProtectedTerminal(backend) as protected:
+                device.type(b"ca\xfft\r")
+                if hidden:
+                    protected.read_hidden_line("Gravitational constant: ")
+                else:
+                    protected.read_visible_line("Epoch: ")
+            unread = device.read_input(0.2)
+
+        assert str(raised.value) == INVALID_INPUT_MESSAGE
+        assert unread == b""
+        expected = "Gravitational constant: " if hidden else "Epoch: ca"
+        assert terminal.alternate_screen == expected
+        assert terminal.normal_screen == PROMPT
+
+    def test_restore_input_clears_python_buffers_even_without_hiding(self):
+        with TerminalDevice(VirtualTerminal("supported")) as device:
+            backend = _backend(device)
+            backend._unread = b"x"
+            backend._typed_ahead = b"secret"
+            backend._utf8_pending = b"\xc3"
+
+            backend.restore_input()
+
+            assert backend._unread is None
+            assert backend._typed_ahead == b""
+            assert backend._utf8_pending == b""
+
+    def test_failed_tcsetattr_on_restore_still_flushes_and_propagates(self, monkeypatch):
+        flushed: list[int] = []
+        real_tcsetattr = termios.tcsetattr
+        real_tcflush = termios.tcflush
+
+        def spy_tcflush(fd: int, queue: int) -> None:
+            flushed.append(queue)
+            real_tcflush(fd, queue)
+
+        def fail_on_restore(fd: int, when: int, attrs: list[object]) -> None:
+            if attrs[3] & termios.ECHO:
+                raise termios.error(5, "Input/output error")
+            real_tcsetattr(fd, when, attrs)
+
+        monkeypatch.setattr(termios, "tcflush", spy_tcflush)
+        monkeypatch.setattr(termios, "tcsetattr", fail_on_restore)
+
+        with TerminalDevice(VirtualTerminal("supported")) as device:
+            backend = _hidden_backend(device)
+            device.type(f"{ENTRY}\r")
+            with pytest.raises(termios.error):
+                backend.restore_input()
+            unread = device.read_input(0.2)
+
+        assert flushed == [termios.TCIFLUSH]
+        assert unread == b""
+
+    def test_failed_startup_clears_typed_ahead_before_next_session(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            backend = _backend(device)
+            backend._typed_ahead = b"leaked"
+            with (
+                FaultyTermios("refused", armed=lambda: QUERY in terminal.alternate_screen_requests),
+                pytest.raises(HiddenInputRequiredError),
+                ProtectedTerminal(backend),
+            ):
+                pass
+            with ProtectedTerminal(backend) as later:
+                device.type("02\r")
+                entry = later.read_visible_line("Orbital model: ")
+
+        assert entry == "02"
+        assert "leaked" not in terminal.alternate_screen + terminal.normal_screen
 
     def test_keys_held_back_by_a_check_are_discarded_with_the_session(self):
         terminal = VirtualTerminal("supported", normal_screen=PROMPT)

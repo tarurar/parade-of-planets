@@ -11,7 +11,13 @@ from parade import observatory
 from parade.cli import main
 from parade.terminal import TerminalBackend, WindowsTerminalBackend
 from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FakeKernel32
-from tests.fake_terminal import ALTERNATE_SCREEN_LOST, HIDDEN_INPUT_LOST, FakeTerminalBackend, keystrokes
+from tests.fake_terminal import (
+    ALTERNATE_SCREEN_LOST,
+    HIDDEN_INPUT_LOST,
+    IDLE_POLL,
+    FakeTerminalBackend,
+    keystrokes,
+)
 from tests.test_cli import EPOCH_REMINDER
 from tests.test_session import REFERENCE_EPOCH_RESULTS
 
@@ -274,6 +280,24 @@ class TestLossWhileViewingResults:
         assert list(backend.keys) == ["ENTER"]
         assert backend.requests == ["enter", "hide", "restore", "leave"]
 
+    @pytest.mark.parametrize("loss", LOSSES)
+    @pytest.mark.parametrize("command", COMMANDS)
+    def test_idle_loss_while_viewing_results_stops_without_waiting_for_a_key(
+        self, capsys, epoch_calculations, command, loss
+    ):
+        entries, transcript = VIEWING_OBSERVATIONS[command]
+        polls = [IDLE_POLL] if loss == HIDDEN_INPUT_LOST else [IDLE_POLL] * 3
+        backend = FakeTerminalBackend(keys=[*_typed(entries), loss, *polls, "ENTER"])
+
+        outcome = _observe(capsys, command, backend)
+
+        assert outcome.status == 1
+        assert outcome.stderr == LOST_MESSAGES[loss]
+        assert outcome.stdout == ""
+        assert backend.screen == transcript
+        assert list(backend.keys) == ["ENTER"]
+        assert backend.requests == ["enter", "hide", "restore", "leave"]
+
 
 def _console_typing(entries: Entries) -> str:
     return "".join(f"{entry}\r" for _, entry in entries)
@@ -341,5 +365,28 @@ class TestWindowsConsoleLossWhileViewingResults:
         assert console.original_buffer.text == ""
         assert console.units_read == len(_console_typing(entries)) + 1
         assert console.unread == ""
+        assert console.shows_original_buffer
+        assert console.input_mode == DEFAULT_INPUT_MODE
+
+    @pytest.mark.parametrize("loss", list(CONSOLE_LOSSES))
+    @pytest.mark.parametrize("command", COMMANDS)
+    def test_idle_loss_while_viewing_results_stops_without_waiting_for_a_key(
+        self, capsys, epoch_calculations, command, loss
+    ):
+        entries, transcript = VIEWING_OBSERVATIONS[command]
+        typed = _console_typing(entries)
+        console = FakeKernel32(typed=typed)
+        lose, message = CONSOLE_LOSSES[loss]
+        console.while_waiting[len(typed)] = lambda: lose(console)
+
+        outcome = _observe(capsys, command, WindowsTerminalBackend(console))
+
+        assert outcome.status == 1
+        assert outcome.stderr == message
+        assert outcome.stdout == ""
+        expected_buffer = transcript if command == "chart" else _results(transcript)
+        assert [buffer.text for buffer in console.created_buffers] == [expected_buffer]
+        assert console.original_buffer.text == ""
+        assert console.units_read == len(typed)
         assert console.shows_original_buffer
         assert console.input_mode == DEFAULT_INPUT_MODE

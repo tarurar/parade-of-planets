@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import inspect
+import math
 import os
 import re
 import select
 import sys
 import time
 import unicodedata
+from collections import deque
 from collections.abc import Sequence
 from ctypes import wintypes
 from types import TracebackType
@@ -31,6 +34,7 @@ from typing import Any, Protocol, Self, cast
 from parade.errors import (
     AlternateScreenRequiredError,
     HiddenInputRequiredError,
+    InvalidTerminalInputError,
     ProtectionLostError,
     TerminalProtection,
 )
@@ -40,6 +44,8 @@ if sys.platform != "win32":
 else:  # pragma: no cover - Windows has no termios; its console backend never needs it
     termios: Any = None
 
+_CLEANUP_ERRORS: tuple[type[BaseException], ...] = (OSError,) if termios is None else (OSError, termios.error)
+
 _ENTER_ALTERNATE_SCREEN = b"\x1b[?1049h"
 _LEAVE_ALTERNATE_SCREEN = b"\x1b[?1049l"
 _QUERY_ALTERNATE_SCREEN = b"\x1b[?1049$p"
@@ -48,6 +54,8 @@ _ALTERNATE_SCREEN_ACTIVE = frozenset({1, 3})  # DECRPM: set, permanently set
 _REPLY_TIMEOUT = 1.0  # seconds; leaves room for a remote session's round trip
 _READ_SIZE = 256
 _KEY_TIMEOUT = 0.1  # seconds; the bytes of a single key arrive together
+_INPUT_POLL_INTERVAL = 0.05  # seconds; detects hidden-input loss promptly while idle
+_SCREEN_CHECK_INTERVAL = 0.15  # seconds; detects alternate-screen loss promptly while idle
 _CLEAR_SCREEN = b"\x1b[2J\x1b[H"
 _CONVENTIONAL_SIZE = (80, 24)
 
@@ -64,6 +72,7 @@ CTRL_C = "CTRL_C"
 EOF = "EOF"
 ESCAPE = "ESCAPE"
 UNKNOWN = "UNKNOWN"
+INVALID_INPUT = "INVALID_INPUT"
 
 _CONTROL_KEYS = {
     "\r": ENTER,
@@ -109,6 +118,9 @@ _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 _ACTIVE_SCREEN_BUFFER = "CONOUT$"
 _CURSOR_MARKERS = ((1, 0), (0, 0))
 _KEY_EVENT = 0x0001
+_WAIT_OBJECT_0 = 0x00000000
+_WAIT_TIMEOUT = 0x00000102
+_TIMED_OUT = object()
 _WINDOWS_VIRTUAL_KEYS = {
     0x21: PAGE_UP,  # VK_PRIOR
     0x22: PAGE_DOWN,  # VK_NEXT
@@ -150,8 +162,13 @@ class TerminalBackend(Protocol):
         """
         ...
 
-    def read_key(self) -> str:
-        """Wait for the next key: one character, or a key name such as ``ENTER``, ``BACKSPACE`` or ``EOF``."""
+    def read_key(self, timeout: float | None = None) -> str | None:
+        """Wait up to ``timeout`` seconds for the next key, or return ``None`` if the wait expires.
+
+        Returns one character or a key name such as ``ENTER``, ``BACKSPACE``,
+        ``EOF`` or ``INVALID_INPUT``. When ``timeout`` is ``None``, waits
+        until a key or end of input arrives.
+        """
         ...
 
     def write(self, text: str) -> None:
@@ -185,15 +202,25 @@ class ProtectedTerminal:
     more is read or shown, not even on the normal screen.
     """
 
-    def __init__(self, backend: TerminalBackend) -> None:
+    def __init__(
+        self,
+        backend: TerminalBackend,
+        *,
+        poll_interval: float = _INPUT_POLL_INTERVAL,
+        screen_check_interval: float = _SCREEN_CHECK_INTERVAL,
+    ) -> None:
         self._backend = backend
         self._active = False
+        self._poll_interval = poll_interval
+        self._screen_check_every = max(1, math.ceil(screen_check_interval / max(poll_interval, 1e-9)))
+        self._accepts_timeout = _read_key_accepts_timeout(backend)
 
     def __enter__(self) -> Self:
         try:
             self._protect()
         except BaseException:
-            self._release()
+            with contextlib.suppress(*_CLEANUP_ERRORS):
+                self._release()
             raise
         self._active = True
         return self
@@ -205,7 +232,11 @@ class ProtectedTerminal:
         traceback: TracebackType | None,
     ) -> None:
         self._active = False
-        self._release()
+        if exc_type is None:
+            self._release()
+        else:
+            with contextlib.suppress(*_CLEANUP_ERRORS):
+                self._release()
 
     def write(self, text: str) -> None:
         """Show text on the alternate screen."""
@@ -244,23 +275,32 @@ class ProtectedTerminal:
     def show_scrollable_results(self, title: str, rows: Sequence[str], footer: str = "Press Enter to exit") -> None:
         """Show results within the active alternate screen until the observer presses Enter."""
         self.verify_protections()
-        _, screen_rows = self.terminal_size()
-        if len(rows) + 4 <= screen_rows:
+        size = self.terminal_size()
+        if _single_screen_lines(title, rows, footer, size[0]) <= size[1]:
             self.clear_screen()
             body = "".join(f"{row}\n" for row in rows)
             self.write(f"{title}\n\n{body}\n")
             self.wait_for_enter(footer)
             return
-        viewport_rows = max(1, screen_rows - 5)
-        max_offset = max(0, len(rows) - viewport_rows)
-        separator = "\n" if screen_rows >= 6 else ""
+        heights = [_wrapped_lines(row, size[0]) for row in rows]
+        max_offset = _max_scroll_offset(heights, title, footer, *size)
         offset = 0
-        self._render_results_page(title, rows, offset, viewport_rows, separator, footer)
+        page_rows, separator = _visible_row_count(heights, offset, title, footer, *size)
+        self._render_results_page(title, rows, offset, page_rows, separator, footer)
         while (key := self._read_key()) != ENTER:
-            next_offset = _scroll_offset(key, offset, viewport_rows, max_offset)
-            if next_offset != offset:
+            next_size = self.terminal_size()
+            resized = next_size != size
+            if resized:
+                size = next_size
+                heights = [_wrapped_lines(row, size[0]) for row in rows]
+                max_offset = _max_scroll_offset(heights, title, footer, *size)
+                offset = min(offset, max_offset)
+                page_rows, separator = _visible_row_count(heights, offset, title, footer, *size)
+            next_offset = _scroll_offset(key, offset, page_rows, max_offset, heights, title, footer, *size)
+            if resized or next_offset != offset:
                 offset = next_offset
-                self._render_results_page(title, rows, offset, viewport_rows, separator, footer)
+                page_rows, separator = _visible_row_count(heights, offset, title, footer, *size)
+                self._render_results_page(title, rows, offset, page_rows, separator, footer)
 
     def _render_results_page(
         self,
@@ -272,9 +312,9 @@ class ProtectedTerminal:
         footer: str,
     ) -> None:
         page = rows[offset : offset + viewport_rows]
-        start = offset + 1
+        start = offset + 1 if page else 0
         end = offset + len(page)
-        status = f"Showing {start}-{end} of {len(rows)} (Up/Down/PgUp/PgDn/j/k to scroll)"
+        status = _status_text(start, end, len(rows))
         body = "".join(f"{row}\n" for row in page)
         self.clear_screen()
         self.write(f"{title}\n\n{body}{separator}{status}\n{footer}")
@@ -287,6 +327,18 @@ class ProtectedTerminal:
             self._active = False
             raise ProtectionLostError(lost)
 
+    def _verify_hidden_input(self) -> None:
+        self._require_active()
+        if not self._backend.confirm_hidden_input():
+            self._active = False
+            raise ProtectionLostError("hidden_input")
+
+    def _verify_alternate_screen(self) -> None:
+        self._require_active()
+        if not self._backend.confirm_alternate_screen():
+            self._active = False
+            raise ProtectionLostError("alternate_screen")
+
     def _lost_protection(self) -> TerminalProtection | None:
         """Hidden input is confirmed first: a terminal answers the alternate screen query as if typing."""
         if not self._backend.confirm_hidden_input():
@@ -298,6 +350,8 @@ class ProtectedTerminal:
     def _read_line(self, *, echo: bool) -> str:
         characters: list[str] = []
         while (key := self._read_key()) != ENTER:
+            if key == INVALID_INPUT:
+                raise InvalidTerminalInputError
             shown = _edit(characters, key)
             if echo and shown:
                 self.write(shown)
@@ -305,14 +359,26 @@ class ProtectedTerminal:
         return "".join(characters)
 
     def _read_key(self) -> str:
-        self._require_active()
-        key = self._backend.read_key()
-        if key == CTRL_C:
-            raise KeyboardInterrupt
-        if key == EOF:
-            raise EOFError
-        self.verify_protections()  # either protection may have gone while waiting for the key
-        return key
+        idle_polls = 0
+        while True:
+            self._require_active()
+            key = (
+                self._backend.read_key(timeout=self._poll_interval)
+                if self._accepts_timeout
+                else self._backend.read_key()
+            )
+            if key is not None:
+                if key == CTRL_C:
+                    raise KeyboardInterrupt
+                if key == EOF:
+                    raise EOFError
+                self.verify_protections()  # either protection may have gone while waiting for the key
+                return key
+            idle_polls += 1
+            # Hidden input always runs first so a DECRQM query never echoes when echo was re-enabled.
+            self._verify_hidden_input()
+            if idle_polls % self._screen_check_every == 0:
+                self._verify_alternate_screen()
 
     def _require_active(self) -> None:
         if not self._active:
@@ -331,16 +397,122 @@ class ProtectedTerminal:
             self._backend.leave_alternate_screen()
 
 
-def _scroll_offset(key: str, offset: int, viewport_rows: int, max_offset: int) -> int:
+def _read_key_accepts_timeout(backend: TerminalBackend) -> bool:
+    """Compatibility guard for backends or test doubles whose ``read_key`` takes no arguments."""
+    try:
+        inspect.signature(backend.read_key).bind(timeout=0.0)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _wrapped_lines(text: str, screen_cols: int) -> int:
+    width = max(1, screen_cols)
+    return sum(max(1, (len(line) + width - 1) // width) for line in text.split("\n"))
+
+
+def _status_text(start: int, end: int, total: int) -> str:
+    return f"Showing {start}-{end} of {total} (Up/Down/PgUp/PgDn/j/k to scroll)"
+
+
+def _single_screen_lines(title: str, rows: Sequence[str], footer: str, screen_cols: int) -> int:
+    body = sum(_wrapped_lines(row, screen_cols) for row in rows)
+    return _wrapped_lines(title, screen_cols) + 2 + body + _wrapped_lines(footer, screen_cols)
+
+
+def _chrome_lines(title: str, status: str, footer: str, screen_cols: int) -> int:
+    return (
+        _wrapped_lines(title, screen_cols)
+        + 1
+        + _wrapped_lines(status, screen_cols)
+        + _wrapped_lines(footer, screen_cols)
+    )
+
+
+def _visible_row_count(
+    heights: Sequence[int],
+    offset: int,
+    title: str,
+    footer: str,
+    screen_cols: int,
+    screen_rows: int,
+) -> tuple[int, str]:
+    total = len(heights)
+    if offset >= total:
+        return 0, ""
+    first_chrome = _chrome_lines(title, _status_text(offset + 1, offset + 1, total), footer, screen_cols)
+    separator = "\n" if heights[offset] + first_chrome + 1 <= screen_rows else ""
+    budget = screen_rows - (1 if separator else 0)
+    used = heights[offset]
+    count = 1
+    while offset + count < total:
+        candidate = used + heights[offset + count]
+        status = _status_text(offset + 1, offset + count + 1, total)
+        if candidate + _chrome_lines(title, status, footer, screen_cols) > budget:
+            break
+        used = candidate
+        count += 1
+    return count, separator
+
+
+def _max_scroll_offset(
+    heights: Sequence[int],
+    title: str,
+    footer: str,
+    screen_cols: int,
+    screen_rows: int,
+) -> int:
+    total = len(heights)
+    if total == 0:
+        return 0
+    max_offset = total - 1
+    for candidate in range(total - 1, -1, -1):
+        count, _ = _visible_row_count(heights, candidate, title, footer, screen_cols, screen_rows)
+        if candidate + count < total:
+            break
+        max_offset = candidate
+    return max_offset
+
+
+def _page_up_offset(
+    heights: Sequence[int],
+    offset: int,
+    title: str,
+    footer: str,
+    screen_cols: int,
+    screen_rows: int,
+) -> int:
+    if offset <= 0:
+        return 0
+    target = offset - 1
+    for candidate in range(offset - 1, -1, -1):
+        count, _ = _visible_row_count(heights, candidate, title, footer, screen_cols, screen_rows)
+        if candidate + count < offset:
+            break
+        target = candidate
+    return target
+
+
+def _scroll_offset(
+    key: str,
+    offset: int,
+    page_rows: int,
+    max_offset: int,
+    heights: Sequence[int],
+    title: str,
+    footer: str,
+    screen_cols: int,
+    screen_rows: int,
+) -> int:
     """Return the clamped row offset after handling a scrolling key."""
     if key in (DOWN, "j"):
         return min(max_offset, offset + 1)
     if key in (UP, "k"):
         return max(0, offset - 1)
     if key in (PAGE_DOWN, " "):
-        return min(max_offset, offset + viewport_rows)
+        return min(max_offset, offset + max(1, page_rows))
     if key == PAGE_UP:
-        return max(0, offset - viewport_rows)
+        return _page_up_offset(heights, offset, title, footer, screen_cols, screen_rows)
     if key == HOME:
         return 0
     if key == END:
@@ -395,6 +567,7 @@ class PosixTerminalBackend:
         self._original_input: list[Any] | None = None
         self._unread: bytes | None = None
         self._typed_ahead = b""
+        self._utf8_pending = b""
 
     def enter_alternate_screen(self) -> bool:
         if not (os.isatty(self._input_fd) and os.isatty(self._output_fd)):
@@ -437,19 +610,39 @@ class PosixTerminalBackend:
             return False
 
     def restore_input(self) -> None:
-        if self._original_input is not None:
-            self._restore_settings(self._original_input)
+        self._unread = None
+        self._typed_ahead = b""
+        self._utf8_pending = b""
+        if self._original_input is None:
+            return
+        original, self._original_input = self._original_input, None
+        first_error: BaseException | None = None
+        try:
             termios.tcflush(self._input_fd, termios.TCIFLUSH)
-            self._unread, self._typed_ahead = None, b""
+        except termios.error as error:
+            first_error = error
+        try:
+            termios.tcsetattr(self._input_fd, termios.TCSANOW, original)
+        except termios.error as error:
+            if first_error is None:
+                first_error = error
+        if first_error is not None:
+            raise first_error
 
-    def read_key(self) -> str:
-        byte = self._read_byte()
+    def read_key(self, timeout: float | None = None) -> str | None:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        if self._utf8_pending:
+            return self._continue_utf8(deadline)
+        byte = self._read_byte(_remaining(deadline))
+        if byte is None:
+            return None
         if not byte:
             return EOF
         if byte == b"\x1b":
             return self._escape_key()
         if byte[0] >= 0x80:
-            return self._utf8_character(byte)
+            self._utf8_pending = byte
+            return self._continue_utf8(deadline)
         character = byte.decode("ascii")
         return _CONTROL_KEYS.get(character, character)
 
@@ -480,18 +673,26 @@ class PosixTerminalBackend:
         self._keep(byte)
         return UNKNOWN
 
-    def _utf8_character(self, lead: bytes) -> str:
-        encoded = lead
-        for _ in range(_utf8_continuations(lead[0])):
-            byte = self._read_byte(_KEY_TIMEOUT)
+    def _continue_utf8(self, deadline: float | None) -> str | None:
+        """Buffer valid UTF-8 prefixes across polls and reject malformed or truncated sequences."""
+        expected = 1 + _utf8_continuations(self._utf8_pending[0])
+        if expected == 1:
+            self._utf8_pending = b""
+            return INVALID_INPUT
+        while len(self._utf8_pending) < expected:
+            byte = self._read_byte(_remaining(deadline))
+            if byte is None:
+                return None
             if not byte or not 0x80 <= byte[0] <= 0xBF:
                 self._keep(byte)
-                return UNKNOWN
-            encoded += byte
+                self._utf8_pending = b""
+                return INVALID_INPUT
+            self._utf8_pending += byte
+        encoded, self._utf8_pending = self._utf8_pending, b""
         try:
             return encoded.decode("utf-8")
         except UnicodeDecodeError:
-            return UNKNOWN
+            return INVALID_INPUT
 
     def _read_byte(self, timeout: float | None = None) -> bytes | None:
         """The next byte, ``b""`` at the end of input, or None if nothing arrives within ``timeout``."""
@@ -578,6 +779,10 @@ def _echo_flags() -> int:
 def _utf8_continuations(lead: int) -> int:
     """How many continuation bytes follow a UTF-8 lead byte; none for a byte that cannot lead."""
     return next((count for first, last, count in _UTF8_CONTINUATIONS if first <= lead <= last), 0)
+
+
+def _remaining(deadline: float | None) -> float | None:
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -672,6 +877,8 @@ class Kernel32(Protocol):
 
     def FlushConsoleInputBuffer(self, handle: Handle, /) -> int: ...
 
+    def WaitForSingleObject(self, handle: Handle, milliseconds: int, /) -> int: ...
+
     def ReadConsoleInputW(
         self,
         handle: Handle,
@@ -717,7 +924,7 @@ class WindowsTerminalBackend:
         self._alternate: Handle = None
         self._input: Handle = None
         self._original_input_mode: int | None = None
-        self._unread: str | None = None
+        self._pending: deque[str] = deque()
 
     def enter_alternate_screen(self) -> bool:
         original = self._kernel32.GetStdHandle(_STD_OUTPUT_HANDLE)
@@ -737,9 +944,11 @@ class WindowsTerminalBackend:
     def leave_alternate_screen(self) -> None:
         if self._alternate is None:
             return
-        self._kernel32.SetConsoleActiveScreenBuffer(self._original)
-        self._kernel32.CloseHandle(self._alternate)
-        self._alternate = None
+        alternate, self._alternate = self._alternate, None
+        activated = bool(self._kernel32.SetConsoleActiveScreenBuffer(self._original))
+        closed = bool(self._kernel32.CloseHandle(alternate))
+        if not (activated and closed):
+            raise OSError("The console could not restore the previous screen.")
 
     def enable_hidden_input(self) -> bool:
         self._input = self._kernel32.GetStdHandle(_STD_INPUT_HANDLE)
@@ -756,18 +965,26 @@ class WindowsTerminalBackend:
         return self._echo_off()
 
     def restore_input(self) -> None:
-        if self._original_input_mode is not None:
-            self._restore_mode(self._original_input_mode)
-            self._kernel32.FlushConsoleInputBuffer(self._input)
+        self._pending.clear()
+        if self._original_input_mode is None:
+            return
+        mode, self._original_input_mode = self._original_input_mode, None
+        flushed = bool(self._kernel32.FlushConsoleInputBuffer(self._input))
+        restored = bool(self._kernel32.SetConsoleMode(self._input, mode))
+        if not (flushed and restored):
+            raise OSError("The console could not restore input settings.")
 
     def _restore_mode(self, mode: int) -> None:
         self._kernel32.SetConsoleMode(self._input, mode)
         self._original_input_mode = None
 
-    def read_key(self) -> str:
-        event = self._read_event()
+    def read_key(self, timeout: float | None = None) -> str | None:
+        event = self._read_event(timeout)
+        if event is _TIMED_OUT:
+            return None
         if event is None:
             return EOF
+        assert isinstance(event, str)
         if len(event) > 1:
             return event
         if _HIGH_SURROGATES[0] <= event <= _HIGH_SURROGATES[1]:
@@ -811,34 +1028,57 @@ class WindowsTerminalBackend:
             raise RuntimeError("The alternate screen buffer is not active.")
         return self._alternate
 
-    def _read_event(self) -> str | None:
-        """The next key name or UTF-16 code unit from the console, or None at the end of input."""
-        if self._unread is not None:
-            event, self._unread = self._unread, None
-            return event
+    def _read_event(self, timeout: float | None = None) -> str | object | None:
+        """The next key name or UTF-16 code unit, ``_TIMED_OUT`` on timeout, or None at the end of input."""
+        if self._pending:
+            return self._pending.popleft()
+        deadline = None if timeout is None else time.monotonic() + timeout
         record = InputRecord()
-        count = wintypes.DWORD()
         while True:
-            if (
-                not self._kernel32.ReadConsoleInputW(self._input, ctypes.pointer(record), 1, ctypes.pointer(count))
-                or not count.value
-            ):
+            if not self._wait_for_input(deadline):
+                return _TIMED_OUT
+            if not self._read_one_record(record):
                 return None
-            if record.EventType != _KEY_EVENT:
-                continue
-            key_event = record.Event.KeyEvent
-            if not key_event.bKeyDown:
-                continue
-            if key_event.uChar.UnicodeChar:
-                return chr(key_event.uChar.UnicodeChar)
-            if (special := _WINDOWS_VIRTUAL_KEYS.get(key_event.wVirtualKeyCode)) is not None:
-                return special
+            event = self._decode_key_event(record)
+            if event is not None:
+                return event
+            if deadline is not None and time.monotonic() >= deadline:
+                return _TIMED_OUT
+
+    def _wait_for_input(self, deadline: float | None) -> bool:
+        if deadline is None:
+            return True
+        timeout_ms = math.ceil(max(0.0, deadline - time.monotonic()) * 1000)
+        return self._kernel32.WaitForSingleObject(self._input, timeout_ms) != _WAIT_TIMEOUT
+
+    def _read_one_record(self, record: InputRecord) -> bool:
+        count = wintypes.DWORD()
+        return bool(
+            self._kernel32.ReadConsoleInputW(self._input, ctypes.pointer(record), 1, ctypes.pointer(count))
+            and count.value
+        )
+
+    def _decode_key_event(self, record: InputRecord) -> str | None:
+        if record.EventType != _KEY_EVENT or not record.Event.KeyEvent.bKeyDown:
+            return None
+        key_event = record.Event.KeyEvent
+        if key_event.uChar.UnicodeChar:
+            event: str | None = chr(key_event.uChar.UnicodeChar)
+        else:
+            event = _WINDOWS_VIRTUAL_KEYS.get(key_event.wVirtualKeyCode)
+        if event is None:
+            return None
+        repeats = max(1, key_event.wRepeatCount)
+        if repeats > 1:
+            self._pending.extend([event] * (repeats - 1))
+        return event
 
     def _join_surrogates(self, high: str) -> str:
-        low = self._read_event()
-        if low is not None and len(low) == 1 and _LOW_SURROGATES[0] <= low <= _LOW_SURROGATES[1]:
+        low = self._read_event(_KEY_TIMEOUT)
+        if isinstance(low, str) and len(low) == 1 and _LOW_SURROGATES[0] <= low <= _LOW_SURROGATES[1]:
             return (high + low).encode("utf-16-le", "surrogatepass").decode("utf-16-le")
-        self._unread = low
+        if isinstance(low, str):
+            self._pending.appendleft(low)
         return high
 
     def _echo_off(self) -> bool:
@@ -916,6 +1156,7 @@ if sys.platform == "win32":  # pragma: no cover - needs a Windows console
             "GetConsoleMode": (bool_, [handle, ctypes.POINTER(dword)]),
             "SetConsoleMode": (bool_, [handle, dword]),
             "FlushConsoleInputBuffer": (bool_, [handle]),
+            "WaitForSingleObject": (dword, [handle, dword]),
             "ReadConsoleInputW": (bool_, [handle, ctypes.POINTER(InputRecord), dword, ctypes.POINTER(dword)]),
             "WriteConsoleW": (bool_, [handle, wintypes.LPCWSTR, dword, ctypes.POINTER(dword), wintypes.LPVOID]),
             "FillConsoleOutputCharacterW": (bool_, [handle, wintypes.WCHAR, dword, coord, ctypes.POINTER(dword)]),

@@ -160,6 +160,52 @@ def _expected_viewport(rows: list[str], offset: int, viewport_rows: int) -> str:
     return f"Observation results\n\n{body}\nShowing {start}-{end} of {len(rows)} {SCROLL_HINT}\nPress Enter to exit"
 
 
+def _wrapped_height(text: str, cols: int) -> int:
+    return sum(max(1, (len(line) + cols - 1) // cols) for line in text.split("\n"))
+
+
+class _SnapshotBackend(FakeTerminalBackend):
+    def __init__(self, *, keys: list[str], size: tuple[int, int]) -> None:
+        super().__init__(keys=keys, size=size)
+        self.pages: list[str] = []
+
+    def clear_screen(self) -> None:
+        if self.visible_screen:
+            self.pages.append(self.visible_screen)
+        super().clear_screen()
+
+
+class _RecordingKernel32(FakeKernel32):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.pages: list[str] = []
+
+    def FillConsoleOutputCharacterW(self, handle: int, character: str, length: int, origin, written) -> int:
+        if (buffer := self._buffer(handle)) is not None and buffer.text:
+            self.pages.append(buffer.text)
+        return super().FillConsoleOutputCharacterW(handle, character, length, origin, written)
+
+
+class _ResizingBackend(FakeTerminalBackend):
+    def __init__(self, *, keys: list[str], sizes: list[tuple[int, int]]) -> None:
+        super().__init__(keys=keys, size=sizes[0])
+        self._sizes = list(sizes)
+        self._step = 0
+        self.pages: list[str] = []
+
+    def read_key(self, timeout: float | None = None) -> str | None:
+        key = super().read_key(timeout)
+        if self._step + 1 < len(self._sizes):
+            self._step += 1
+            self.size = self._sizes[self._step]
+        return key
+
+    def clear_screen(self) -> None:
+        if self.visible_screen:
+            self.pages.append(self.visible_screen)
+        super().clear_screen()
+
+
 class TestScrollNavigation:
     @pytest.mark.parametrize(
         ("keys", "expected_offset", "expected_erasures"),
@@ -204,13 +250,77 @@ class TestScrollNavigation:
 
     def test_six_row_terminal_scrolls_to_latest_and_back_to_earliest(self) -> None:
         rows = _sample_rows(4)
-        backend = FakeTerminalBackend(keys=["DOWN", "DOWN", "DOWN", "DOWN", "ENTER"], size=(80, 6))
+        backend = _SnapshotBackend(
+            keys=["DOWN", "DOWN", "DOWN", "DOWN", "UP", "UP", "UP", "UP", "ENTER"],
+            size=(80, 6),
+        )
 
         with ProtectedTerminal(backend) as terminal:
             show_observation_results(terminal, rows)
 
-        assert backend.visible_screen == _expected_viewport(rows, 3, 1)
-        assert backend.erasures == 4
+        pages = [*backend.pages, backend.visible_screen]
+        assert pages == [
+            _expected_viewport(rows, 0, 1),
+            _expected_viewport(rows, 1, 1),
+            _expected_viewport(rows, 2, 1),
+            _expected_viewport(rows, 3, 1),
+            _expected_viewport(rows, 2, 1),
+            _expected_viewport(rows, 1, 1),
+            _expected_viewport(rows, 0, 1),
+        ]
+        assert backend.erasures == 7
+
+    @pytest.mark.parametrize("cols", [24, 19], ids=["24x8", "19x8"])
+    def test_narrow_terminal_wraps_long_rows_and_scrolls_within_height(self, cols: int) -> None:
+        rows = [
+            'Epoch 2026    " abcdefghij "',
+            'Epoch 2027    "klmnopqrstuv"',
+            'Epoch 2028    "wxyzabcdef  "',
+            'Epoch 2029    "  abcdefgh  "',
+        ]
+        backend = _SnapshotBackend(
+            keys=["DOWN", "END", "PAGE_UP", "HOME", "ENTER"],
+            size=(cols, 8),
+        )
+
+        with ProtectedTerminal(backend) as terminal:
+            show_observation_results(terminal, rows)
+
+        pages = [*backend.pages, backend.visible_screen]
+        assert len(pages) == 5
+        for page in pages:
+            assert _wrapped_height(page, cols) <= 8
+            assert SCROLL_HINT in page
+        assert rows[0] in pages[0] and rows[1] not in pages[0]
+        assert rows[1] in pages[1]
+        assert rows[3] in pages[2]
+        assert rows[2] in pages[3]
+        assert rows[0] in pages[4]
+
+    def test_resize_repacks_and_clamps_viewport(self) -> None:
+        rows = [
+            'Epoch 2026    " abcdefghij "',
+            'Epoch 2027    "klmnopqrstuv"',
+            'Epoch 2028    "wxyzabcdef  "',
+            'Epoch 2029    "  abcdefgh  "',
+        ]
+        backend = _ResizingBackend(
+            keys=["END", "x", "x", "ENTER"],
+            sizes=[(24, 8), (24, 8), (80, 10), (24, 6)],
+        )
+
+        with ProtectedTerminal(backend) as terminal:
+            show_observation_results(terminal, rows)
+
+        pages = [*backend.pages, backend.visible_screen]
+        assert len(pages) == 4
+        assert _wrapped_height(pages[0], 24) <= 8
+        assert "Showing 1-1 of 4" in pages[0]
+        assert "Showing 4-4 of 4" in pages[1]
+        assert _wrapped_height(pages[2], 80) <= 10
+        assert "Showing 1-4 of 4" in pages[2]
+        assert _wrapped_height(pages[3], 24) <= 8
+        assert "Showing 1-1 of 4" in pages[3]
 
     @pytest.mark.parametrize(("key", "error"), [("CTRL_C", KeyboardInterrupt), ("EOF", EOFError)])
     def test_cancelling_while_scrolling_stops_immediately(self, key: str, error: type[BaseException]) -> None:
@@ -312,12 +422,13 @@ class TestWindowsConsoleScrolling:
     def test_scrolls_long_results_with_virtual_keys_and_j_k_on_alternate_buffer(self) -> None:
         rows = _sample_rows(20)
         events = _windows_key_events(0x28, "j", 0x22, 0x21, 0x26, "k", 0x23, 0x24, "x", "\r")
-        console = FakeKernel32(events=events, window=(80, 10))
+        console = _RecordingKernel32(events=events, window=(80, 10))
 
         with ProtectedTerminal(WindowsTerminalBackend(console)) as terminal:
             show_observation_results(terminal, rows)
 
-        assert console.created_buffers[0].text == _expected_viewport(rows, 0, 5)
+        pages = [*console.pages, console.created_buffers[0].text]
+        assert pages == [_expected_viewport(rows, offset, 5) for offset in (0, 1, 2, 7, 2, 1, 0, 15, 0)]
         assert console.original_buffer.text == ""
         assert console.shows_original_buffer
         assert console.open_handles == set()

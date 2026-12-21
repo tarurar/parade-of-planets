@@ -8,8 +8,14 @@ import pytest
 
 from parade.errors import AlternateScreenRequiredError, HiddenInputRequiredError, ProtectionLostError
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal, WindowsTerminalBackend, system_terminal
-from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FakeKernel32
-from tests.fake_terminal import ALTERNATE_SCREEN_LOST, HIDDEN_INPUT_LOST, FakeTerminalBackend, keystrokes
+from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FOCUS_EVENT, ConsoleEvent, FakeKernel32, key_event
+from tests.fake_terminal import (
+    ALTERNATE_SCREEN_LOST,
+    HIDDEN_INPUT_LOST,
+    IDLE_POLL,
+    FakeTerminalBackend,
+    keystrokes,
+)
 
 ALTERNATE_SCREEN_REQUIRED = "Alternate screen required. Run this command in a terminal that supports it."
 HIDDEN_INPUT_REQUIRED = "Hidden input required. Run this command in a terminal that can hide input."
@@ -430,6 +436,53 @@ class TestLostProtection:
 
         assert backend.unprotected_reads == 0
 
+    @pytest.mark.parametrize(("loss", "message"), LOSSES)
+    def test_idle_loss_stops_without_waiting_for_a_key(self, loss, message):
+        polls = [IDLE_POLL] if loss == HIDDEN_INPUT_LOST else [IDLE_POLL] * 3
+        backend = FakeTerminalBackend(keys=[loss, *polls, "t", "ENTER"])
+
+        with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(backend) as terminal:
+            terminal.read_hidden_line("Gravitational constant: ")
+
+        assert str(raised.value) == message
+        assert list(backend.keys) == ["t", "ENTER"]
+        assert backend.screen == "Gravitational constant: "
+        assert backend.normal_screen == ""
+
+    def test_idle_loss_of_both_protections_checks_hidden_input_first(self):
+        backend = FakeTerminalBackend(keys=[ALTERNATE_SCREEN_LOST, HIDDEN_INPUT_LOST, IDLE_POLL, "t"])
+
+        with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(backend, poll_interval=0.01) as terminal:
+            terminal.read_hidden_line("Gravitational constant: ")
+
+        assert str(raised.value) == HIDDEN_INPUT_LOST_MESSAGE
+        assert list(backend.keys) == ["t"]
+
+    @pytest.mark.parametrize(
+        ("flags", "expected"),
+        [
+            pytest.param({"confirms": False, "failures": {"leave": OSError("boom")}}, AlternateScreenRequiredError),
+            pytest.param({"hides_input": False, "failures": {"restore": OSError("boom")}}, HiddenInputRequiredError),
+        ],
+    )
+    def test_startup_cleanup_error_does_not_mask_refusal(self, flags, expected):
+        backend = FakeTerminalBackend(**flags)
+
+        with pytest.raises(expected), ProtectedTerminal(backend):
+            pass
+
+    def test_protection_loss_not_masked_by_cleanup_errors(self):
+        backend = FakeTerminalBackend(
+            keys=[HIDDEN_INPUT_LOST, "t"],
+            failures={"restore": OSError("restore boom"), "leave": OSError("leave boom")},
+        )
+
+        with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(backend) as terminal:
+            terminal.read_hidden_line("Gravitational constant: ")
+
+        assert str(raised.value) == HIDDEN_INPUT_LOST_MESSAGE
+        assert backend.requests == ["enter", "hide", "restore", "leave"]
+
 
 class TestWindowsConsole:
     def test_confirmed_switch_shows_the_alternate_buffer(self):
@@ -595,6 +648,109 @@ class TestWindowsReadKey:
 
         assert backend.read_key() == "EOF"
 
+    def test_repeat_count_is_honored_for_characters_spaces_and_navigation(self):
+        events = [
+            key_event("a"),
+            key_event(" ", repeat_count=3),
+            key_event("b"),
+            key_event("a", repeat_count=3),
+            key_event("b"),
+            key_event(virtual_key=0x28, repeat_count=2),
+        ]
+        backend = _hidden_console(FakeKernel32(events=events))
+
+        keys = [backend.read_key() for _ in range(11)]
+
+        assert keys == ["a", " ", " ", " ", "b", "a", "a", "a", "b", "DOWN", "DOWN"]
+
+    def test_pending_repeats_are_discarded_on_restore(self):
+        console = FakeKernel32(events=[key_event("a", repeat_count=3)])
+        backend = _hidden_console(console)
+
+        first = backend.read_key()
+        backend.restore_input()
+        second = backend.read_key()
+
+        assert first == "a"
+        assert second == "EOF"
+
+    def test_lone_high_surrogate_buffered_char_is_cleared_on_protection_loss(self):
+        console = FakeKernel32(typed="\ud800x")
+        console.while_waiting[1] = console.turn_echo_on
+        backend = WindowsTerminalBackend(console)
+
+        with pytest.raises(ProtectionLostError), ProtectedTerminal(backend) as protected:
+            protected.read_hidden_line("Constellation: ")
+
+        assert backend.read_key() == "EOF"
+
+    def test_read_key_timeout_skips_non_key_events_and_returns_none(self):
+        events = [ConsoleEvent(event_type=FOCUS_EVENT), key_event(virtual_key=0x28, key_down=False)]
+        backend = _hidden_console(FakeKernel32(events=events, wait_on_empty=True))
+
+        assert backend.read_key(timeout=0.05) is None
+
+    @pytest.mark.parametrize(
+        ("lose", "message"),
+        [
+            pytest.param(FakeKernel32.turn_echo_on, HIDDEN_INPUT_LOST_MESSAGE, id="echo-on"),
+            pytest.param(FakeKernel32.show_original_buffer, ALTERNATE_SCREEN_LOST_MESSAGE, id="original-buffer"),
+        ],
+    )
+    def test_idle_loss_stops_without_waiting_for_a_key(self, lose, message):
+        console = FakeKernel32()
+        console.while_waiting[0] = lambda: lose(console)
+
+        with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(WindowsTerminalBackend(console)) as term:
+            term.read_hidden_line("Gravitational constant: ")
+
+        assert str(raised.value) == message
+        assert console.units_read == 0
+        assert console.shows_original_buffer
+        assert console.input_mode == DEFAULT_INPUT_MODE
+
+    def test_failed_flush_still_restores_input_mode_and_raises(self):
+        console = FakeKernel32(flushes_input=False)
+        backend = _hidden_console(console)
+
+        with pytest.raises(OSError):
+            backend.restore_input()
+
+        assert console.flush_attempts == 1
+        assert console.input_mode == DEFAULT_INPUT_MODE
+
+    def test_failed_set_mode_still_flushes_input_and_raises(self):
+        console = FakeKernel32(typed="secret", restores_input_mode=False)
+        backend = _hidden_console(console)
+
+        with pytest.raises(OSError):
+            backend.restore_input()
+
+        assert console.flush_attempts == 1
+        assert console.unread == ""
+
+    def test_failed_close_handle_still_restores_active_buffer_and_raises(self):
+        console = FakeKernel32(closes_handles=False)
+        backend = _hidden_console(console)
+        alternate = console.active
+
+        with pytest.raises(OSError):
+            backend.leave_alternate_screen()
+
+        assert console.shows_original_buffer
+        assert alternate in console.close_attempts
+
+    def test_failed_restore_active_buffer_still_closes_handle_and_raises(self):
+        console = FakeKernel32(restores_active_buffer=False)
+        backend = _hidden_console(console)
+        alternate = console.active
+
+        with pytest.raises(OSError):
+            backend.leave_alternate_screen()
+
+        assert alternate in console.closed
+        assert console.open_handles == set()
+
 
 class TestWindowsConsoleDuringTheObservation:
     def test_shown_alternate_buffer_is_confirmed_again(self):
@@ -730,10 +886,12 @@ class TestWindowsWrite:
         backend.write("Gravitational constant: ")
 
         backend.clear_screen()
+        cursor_after_clear = console.shown_buffer.cursor
         backend.write("Observation results")
 
+        assert cursor_after_clear == (0, 0)
         assert console.shown_buffer.text == "Observation results"
-        assert console.shown_buffer.cursor == (0, 0)
+        assert console.shown_buffer.cursor == (len("Observation results"), 0)
 
     def test_clearing_without_the_alternate_buffer_is_refused(self):
         console = FakeKernel32()
