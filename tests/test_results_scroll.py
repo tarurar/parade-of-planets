@@ -160,8 +160,12 @@ def _expected_viewport(rows: list[str], offset: int, viewport_rows: int) -> str:
     return f"Observation results\n\n{body}\nShowing {start}-{end} of {len(rows)} {SCROLL_HINT}\nPress Enter to exit"
 
 
-def _wrapped_height(text: str, cols: int) -> int:
-    return sum(max(1, (len(line) + cols - 1) // cols) for line in text.split("\n"))
+def _physical_lines(text: str, cols: int) -> list[str]:
+    lines: list[str] = []
+    for logical in text.split("\n"):
+        chunks = [logical[start : start + cols] for start in range(0, len(logical), cols)]
+        lines.extend(chunks or [""])
+    return lines
 
 
 class _SnapshotBackend(FakeTerminalBackend):
@@ -289,7 +293,7 @@ class TestScrollNavigation:
         pages = [*backend.pages, backend.visible_screen]
         assert len(pages) == 5
         for page in pages:
-            assert _wrapped_height(page, cols) <= 8
+            assert len(_physical_lines(page, cols)) <= 8
             assert SCROLL_HINT in page
         assert rows[0] in pages[0] and rows[1] not in pages[0]
         assert rows[1] in pages[1]
@@ -314,13 +318,88 @@ class TestScrollNavigation:
 
         pages = [*backend.pages, backend.visible_screen]
         assert len(pages) == 4
-        assert _wrapped_height(pages[0], 24) <= 8
+        assert len(_physical_lines(pages[0], 24)) <= 8
         assert "Showing 1-1 of 4" in pages[0]
         assert "Showing 4-4 of 4" in pages[1]
-        assert _wrapped_height(pages[2], 80) <= 10
-        assert "Showing 1-4 of 4" in pages[2]
-        assert _wrapped_height(pages[3], 24) <= 8
-        assert "Showing 1-1 of 4" in pages[3]
+        assert len(_physical_lines(pages[2], 80)) <= 10
+        assert all(row in pages[2] for row in rows)
+        assert SCROLL_HINT not in pages[2]
+        assert len(_physical_lines(pages[3], 24)) <= 6
+        assert "Observation results" in pages[3]
+        assert rows[0] in pages[3]
+        assert "1-1/4" in pages[3]
+        assert "Press Enter to exit" in pages[3]
+
+    @pytest.mark.parametrize(
+        ("initial_size", "shrunk_size"),
+        [
+            pytest.param((80, 24), (80, 6), id="80x24-to-80x6"),
+            pytest.param((80, 10), (24, 8), id="80x10-to-24x8"),
+        ],
+    )
+    def test_shrinking_from_single_screen_switches_to_scrollable_mode(
+        self, initial_size: tuple[int, int], shrunk_size: tuple[int, int]
+    ) -> None:
+        rows = [
+            'Epoch 2026    " abcdefghij "',
+            'Epoch 2027    "klmnopqrstuv"',
+            'Epoch 2028    "wxyzabcdef  "',
+            'Epoch 2029    "  abcdefgh  "',
+        ]
+        backend = _ResizingBackend(
+            keys=["END", "HOME", "ENTER"],
+            sizes=[initial_size, shrunk_size],
+        )
+
+        with ProtectedTerminal(backend) as terminal:
+            show_observation_results(terminal, rows)
+
+        pages = [*backend.pages, backend.visible_screen]
+        assert len(pages) == 3
+        assert SCROLL_HINT not in pages[0]
+        assert all(row in pages[0] for row in rows)
+        assert len(_physical_lines(pages[1], shrunk_size[0])) <= shrunk_size[1]
+        assert rows[3] in pages[1]
+        assert "Showing 4-4 of 4" in pages[1]
+        assert len(_physical_lines(pages[2], shrunk_size[0])) <= shrunk_size[1]
+        assert rows[0] in pages[2]
+        assert "Showing 1-1 of 4" in pages[2]
+
+    def test_narrow_five_row_terminal_keeps_every_page_within_five_lines(self) -> None:
+        rows = [
+            'Epoch 2026    " abcdefghij "',
+            'Epoch 2027    "klmnopqrstuv"',
+            'Epoch 2028    "wxyzabcdef  "',
+            'Epoch 2029    "  abcdefgh  "',
+        ]
+        backend = _SnapshotBackend(keys=["DOWN", "END", "PAGE_UP", "HOME", "ENTER"], size=(24, 5))
+
+        with ProtectedTerminal(backend) as terminal:
+            show_observation_results(terminal, rows)
+
+        pages = [*backend.pages, backend.visible_screen]
+        expected_rows = [0, 1, 3, 2, 0]
+        assert len(pages) == len(expected_rows)
+        for page, row_index in zip(pages, expected_rows, strict=True):
+            assert len(_physical_lines(page, 24)) <= 5
+            assert rows[row_index] in page
+            assert f"{row_index + 1}-{row_index + 1}/4" in page
+            assert "Press Enter to exit" in page
+
+    @pytest.mark.parametrize("height", [4, 3], ids=["24x4", "24x3"])
+    def test_degenerate_narrow_short_terminal_keeps_row_and_footer_within_height(self, height: int) -> None:
+        rows = [
+            'Epoch 2026    " abcdefghij "',
+            'Epoch 2027    "klmnopqrstuv"',
+        ]
+        backend = FakeTerminalBackend(keys=["ENTER"], size=(24, height))
+
+        with ProtectedTerminal(backend) as terminal:
+            show_observation_results(terminal, rows)
+
+        assert len(_physical_lines(backend.visible_screen, 24)) <= height
+        assert rows[0] in backend.visible_screen
+        assert "Press Enter to exit" in backend.visible_screen
 
     @pytest.mark.parametrize(("key", "error"), [("CTRL_C", KeyboardInterrupt), ("EOF", EOFError)])
     def test_cancelling_while_scrolling_stops_immediately(self, key: str, error: type[BaseException]) -> None:

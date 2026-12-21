@@ -138,7 +138,7 @@ def epoch_calculations(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 def termination_requests() -> Iterator[list[int]]:
     """Record termination requests reaching the handler in place before the observatory, instead of ending pytest."""
     requests: list[int] = []
-    signals = [sig for name in ("SIGTERM", "SIGHUP") if (sig := getattr(signal, name, None)) is not None]
+    signals = [sig for name in ("SIGTERM", "SIGHUP", "SIGQUIT") if (sig := getattr(signal, name, None)) is not None]
     previous = {sig: signal.signal(sig, lambda signum, frame: requests.append(signum)) for sig in signals}
     yield requests
     for sig, handler in previous.items():
@@ -305,10 +305,37 @@ class TestFailedRestoration:
         assert not backend.input_hidden
 
     @pytest.mark.parametrize(
-        "flag",
-        ["flushes_input", "restores_input_mode", "closes_handles", "restores_active_buffer"],
+        ("flag", "observe", "expected"),
+        [
+            pytest.param(
+                "flushes_input",
+                lambda console: (console.input_mode, console.shows_original_buffer),
+                (DEFAULT_INPUT_MODE, True),
+                id="flushes-input",
+            ),
+            pytest.param(
+                "restores_input_mode",
+                lambda console: (console.unread, console.shows_original_buffer),
+                ("", True),
+                id="restores-input-mode",
+            ),
+            pytest.param(
+                "closes_handles",
+                lambda console: (console.shows_original_buffer, console.input_mode),
+                (True, DEFAULT_INPUT_MODE),
+                id="closes-handles",
+            ),
+            pytest.param(
+                "restores_active_buffer",
+                lambda console: (console.open_handles, console.input_mode),
+                (set(), DEFAULT_INPUT_MODE),
+                id="restores-active-buffer",
+            ),
+        ],
     )
-    def test_windows_cleanup_failure_reports_safe_diagnostic_and_finishes_other_steps(self, capsys, flag):
+    def test_windows_cleanup_failure_reports_safe_diagnostic_and_finishes_other_steps(
+        self, capsys, flag, observe, expected
+    ):
         console = FakeKernel32(
             typed="".join(f"{entry}\r" for entry in ENTRIES["read"]) + "\r",
             **{flag: False},
@@ -321,18 +348,59 @@ class TestFailedRestoration:
         assert captured.out == ""
         assert captured.err == UNEXPECTED_FAILURE
         assert console.flush_attempts == 1
-        if flag == "flushes_input":
-            assert console.input_mode == DEFAULT_INPUT_MODE
-            assert console.shows_original_buffer
-        elif flag == "restores_input_mode":
-            assert console.unread == ""
-            assert console.shows_original_buffer
-        elif flag == "closes_handles":
-            assert console.shows_original_buffer
-            assert console.input_mode == DEFAULT_INPUT_MODE
-        else:
-            assert console.open_handles == set()
-            assert console.input_mode == DEFAULT_INPUT_MODE
+        assert observe(console) == expected
+
+    @posix_only
+    def test_sighup_during_posix_tcflush_finishes_restoration_and_returns_129(
+        self, capsys, monkeypatch, termination_requests
+    ):
+        real_tcflush = termios.tcflush
+        flushed: list[int] = []
+
+        def interrupt_during_flush(fd: int, queue: int) -> None:
+            flushed.append(queue)
+            signal.raise_signal(signal.SIGHUP)
+            real_tcflush(fd, queue)
+
+        monkeypatch.setattr(termios, "tcflush", interrupt_during_flush)
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            device.type_when_shown("Orbital model: ", f"{INTERPRET_TYPED}\r{TYPEAHEAD}\r")
+            status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            unread = device.read_input(0.2)
+            lflag = termios.tcgetattr(device.fd)[3]
+
+        captured = capsys.readouterr()
+        assert status == 128 + signal.SIGHUP
+        assert (captured.out, captured.err) == ("", OBSERVATION_CANCELLED)
+        assert flushed == [termios.TCIFLUSH]
+        assert unread == b""
+        assert lflag & termios.ECHO
+        assert lflag & termios.ICANON
+        assert_protected_requests(terminal.alternate_screen_requests)
+        assert terminal.normal_screen == ""
+        assert termination_requests == []
+
+    def test_sigterm_during_windows_flush_finishes_restoration_and_returns_143(self, capsys, termination_requests):
+        class _SignallingKernel32(FakeKernel32):
+            def FlushConsoleInputBuffer(self, handle: int) -> int:
+                signal.raise_signal(signal.SIGTERM)
+                return super().FlushConsoleInputBuffer(handle)
+
+        console = _SignallingKernel32(typed=f"{INTERPRET_TYPED}\r{TYPEAHEAD}\r")
+
+        status = main(["interpret"], terminal=lambda: WindowsTerminalBackend(console))
+
+        captured = capsys.readouterr()
+        assert status == 128 + signal.SIGTERM
+        assert (captured.out, captured.err) == ("", OBSERVATION_CANCELLED)
+        assert console.flush_attempts == 1
+        assert console.unread == ""
+        assert console.input_mode == DEFAULT_INPUT_MODE
+        assert console.shows_original_buffer
+        assert console.open_handles == set()
+        assert termination_requests == []
 
 
 INTERPRET_TYPED = f"02\r2026\r3\r{CONSTANT}\r9\r"
@@ -490,6 +558,10 @@ def _ctrl_d(session: TerminalSession) -> None:
     session.type("\x04")
 
 
+def _ctrl_backslash(session: TerminalSession) -> None:
+    session.type("\x1c")
+
+
 def _terminate(session: TerminalSession) -> None:
     session.send_signal(signal.SIGTERM)
 
@@ -536,8 +608,8 @@ def _run(argv: list[str], workspace: Path, entries: Entries, end: Ending) -> Run
 class TestRealTerminal:
     @pytest.mark.parametrize(
         ("end", "status"),
-        [(_ctrl_c, 130), (_ctrl_d, 130), (_terminate, 143), (_hangup, 129)],
-        ids=["ctrl-c", "ctrl-d", "termination request", "hangup"],
+        [(_ctrl_c, 130), (_ctrl_d, 130), (_ctrl_backslash, 131), (_terminate, 143), (_hangup, 129)],
+        ids=["ctrl-c", "ctrl-d", "ctrl-backslash", "termination request", "hangup"],
     )
     def test_cancelling_while_typing_the_constant_restores_the_terminal(self, tmp_path, end, status):
         workspace = _workspace(tmp_path)

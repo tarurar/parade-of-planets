@@ -67,10 +67,15 @@ class ScreenBuffer:
     size: tuple[int, int] = (80, 25)
     window: tuple[int, int] = (80, 25)
     written: bytearray = field(default_factory=bytearray)
+    history: bytearray = field(default_factory=bytearray)
 
     @property
     def text(self) -> str:
         return self.written.decode("utf-16-le", "surrogatepass")
+
+    @property
+    def transcript(self) -> str:
+        return self.history.decode("utf-16-le", "surrogatepass")
 
 
 @dataclass
@@ -101,6 +106,7 @@ class FakeKernel32:
     restores_input_mode: bool = True
     restores_active_buffer: bool = True
     wait_on_empty: bool = False
+    wait_fails: bool = False
     window: tuple[int, int] = (80, 25)
     buffers: dict[int, ScreenBuffer] = field(default_factory=dict)
     aliases: dict[int, int] = field(default_factory=dict)
@@ -199,7 +205,7 @@ class FakeKernel32:
         return 1
 
     def WaitForSingleObject(self, handle: int, milliseconds: int) -> int:
-        if handle != _CONSOLE_INPUT:
+        if handle != _CONSOLE_INPUT or self.wait_fails:
             return WAIT_FAILED
         if self._events:
             return WAIT_OBJECT_0
@@ -242,6 +248,7 @@ class FakeKernel32:
         units = min(count, self.write_limit)
         chunk = text.encode("utf-16-le", "surrogatepass")[: 2 * units]
         buffer.written += chunk
+        buffer.history += chunk
         _advance_cursor(buffer, chunk.decode("utf-16-le", "replace"))
         written.contents.value = units
         return 1
