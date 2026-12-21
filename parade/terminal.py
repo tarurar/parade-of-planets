@@ -23,6 +23,7 @@ import select
 import sys
 import time
 import unicodedata
+from collections.abc import Sequence
 from ctypes import wintypes
 from types import TracebackType
 from typing import Any, Protocol, Self, cast
@@ -107,6 +108,15 @@ _OPEN_EXISTING = 3
 _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 _ACTIVE_SCREEN_BUFFER = "CONOUT$"
 _CURSOR_MARKERS = ((1, 0), (0, 0))
+_KEY_EVENT = 0x0001
+_WINDOWS_VIRTUAL_KEYS = {
+    0x21: PAGE_UP,  # VK_PRIOR
+    0x22: PAGE_DOWN,  # VK_NEXT
+    0x23: END,  # VK_END
+    0x24: HOME,  # VK_HOME
+    0x26: UP,  # VK_UP
+    0x28: DOWN,  # VK_DOWN
+}
 
 
 class TerminalBackend(Protocol):
@@ -231,6 +241,44 @@ class ProtectedTerminal:
         while self._read_key() != ENTER:
             pass
 
+    def show_scrollable_results(self, title: str, rows: Sequence[str], footer: str = "Press Enter to exit") -> None:
+        """Show results within the active alternate screen until the observer presses Enter."""
+        self.verify_protections()
+        _, screen_rows = self.terminal_size()
+        if len(rows) + 4 <= screen_rows:
+            self.clear_screen()
+            body = "".join(f"{row}\n" for row in rows)
+            self.write(f"{title}\n\n{body}\n")
+            self.wait_for_enter(footer)
+            return
+        viewport_rows = max(1, screen_rows - 5)
+        max_offset = max(0, len(rows) - viewport_rows)
+        separator = "\n" if screen_rows >= 6 else ""
+        offset = 0
+        self._render_results_page(title, rows, offset, viewport_rows, separator, footer)
+        while (key := self._read_key()) != ENTER:
+            next_offset = _scroll_offset(key, offset, viewport_rows, max_offset)
+            if next_offset != offset:
+                offset = next_offset
+                self._render_results_page(title, rows, offset, viewport_rows, separator, footer)
+
+    def _render_results_page(
+        self,
+        title: str,
+        rows: Sequence[str],
+        offset: int,
+        viewport_rows: int,
+        separator: str,
+        footer: str,
+    ) -> None:
+        page = rows[offset : offset + viewport_rows]
+        start = offset + 1
+        end = offset + len(page)
+        status = f"Showing {start}-{end} of {len(rows)} (Up/Down/PgUp/PgDn/j/k to scroll)"
+        body = "".join(f"{row}\n" for row in page)
+        self.clear_screen()
+        self.write(f"{title}\n\n{body}{separator}{status}\n{footer}")
+
     def verify_protections(self) -> None:
         """Stop the session for good unless the alternate screen and hidden input both still hold."""
         self._require_active()
@@ -281,6 +329,23 @@ class ProtectedTerminal:
             self._backend.restore_input()
         finally:
             self._backend.leave_alternate_screen()
+
+
+def _scroll_offset(key: str, offset: int, viewport_rows: int, max_offset: int) -> int:
+    """Return the clamped row offset after handling a scrolling key."""
+    if key in (DOWN, "j"):
+        return min(max_offset, offset + 1)
+    if key in (UP, "k"):
+        return max(0, offset - 1)
+    if key in (PAGE_DOWN, " "):
+        return min(max_offset, offset + viewport_rows)
+    if key == PAGE_UP:
+        return max(0, offset - viewport_rows)
+    if key == HOME:
+        return 0
+    if key == END:
+        return max_offset
+    return offset
 
 
 def _edit(characters: list[str], key: str) -> str:
@@ -545,6 +610,38 @@ class ConsoleScreenBufferInfo(ctypes.Structure):
     )
 
 
+class KeyEventChar(ctypes.Union):
+    """The character payload of a Windows console ``KEY_EVENT_RECORD``."""
+
+    _fields_ = (("UnicodeChar", wintypes.WORD), ("AsciiChar", ctypes.c_char))
+
+
+class KeyEventRecord(ctypes.Structure):
+    """A Windows console ``KEY_EVENT_RECORD`` (16 bytes on Win32)."""
+
+    _fields_ = (
+        # c_int32 / c_uint32 match Win32's 32-bit BOOL/DWORD across LP64 and LLP64.
+        ("bKeyDown", ctypes.c_int32),
+        ("wRepeatCount", wintypes.WORD),
+        ("wVirtualKeyCode", wintypes.WORD),
+        ("wVirtualScanCode", wintypes.WORD),
+        ("uChar", KeyEventChar),
+        ("dwControlKeyState", ctypes.c_uint32),
+    )
+
+
+class InputRecordEvent(ctypes.Union):
+    """The event union of a Windows console ``INPUT_RECORD`` (16 bytes on Win32)."""
+
+    _fields_ = (("KeyEvent", KeyEventRecord),)
+
+
+class InputRecord(ctypes.Structure):
+    """A Windows console ``INPUT_RECORD`` (20 bytes on Win32)."""
+
+    _fields_ = (("EventType", wintypes.WORD), ("Event", InputRecordEvent))
+
+
 Handle = int | None
 
 
@@ -575,13 +672,12 @@ class Kernel32(Protocol):
 
     def FlushConsoleInputBuffer(self, handle: Handle, /) -> int: ...
 
-    def ReadConsoleW(
+    def ReadConsoleInputW(
         self,
         handle: Handle,
-        buffer: ctypes.Array[ctypes.c_wchar],
-        count: int,
-        read: ctypes._Pointer[wintypes.DWORD],
-        control: None,
+        buffer: ctypes._Pointer[InputRecord],
+        length: int,
+        events_read: ctypes._Pointer[wintypes.DWORD],
         /,
     ) -> int: ...
 
@@ -610,9 +706,9 @@ class WindowsTerminalBackend:
     not yet read.
 
     Text goes to the alternate buffer itself, never to standard output,
-    which still names the original buffer. Without virtual terminal input
-    the console delivers characters and Enter, Backspace, Esc and Ctrl-Z,
-    but not the navigation keys.
+    which still names the original buffer. Keys arrive via ``ReadConsoleInputW``
+    so navigation keys (arrows, Page Up, Page Down, Home and End) work
+    alongside Unicode characters and control keys.
     """
 
     def __init__(self, kernel32: Kernel32) -> None:
@@ -669,12 +765,14 @@ class WindowsTerminalBackend:
         self._original_input_mode = None
 
     def read_key(self) -> str:
-        unit = self._read_unit()
-        if unit is None:
+        event = self._read_event()
+        if event is None:
             return EOF
-        if _HIGH_SURROGATES[0] <= unit <= _HIGH_SURROGATES[1]:
-            unit = self._join_surrogates(unit)
-        return _CONSOLE_KEYS.get(unit, unit)
+        if len(event) > 1:
+            return event
+        if _HIGH_SURROGATES[0] <= event <= _HIGH_SURROGATES[1]:
+            event = self._join_surrogates(event)
+        return _CONSOLE_KEYS.get(event, event)
 
     def write(self, text: str) -> None:
         alternate = self._require_alternate()
@@ -713,20 +811,32 @@ class WindowsTerminalBackend:
             raise RuntimeError("The alternate screen buffer is not active.")
         return self._alternate
 
-    def _read_unit(self) -> str | None:
-        """The next UTF-16 code unit typed at the console, or None at the end of input."""
+    def _read_event(self) -> str | None:
+        """The next key name or UTF-16 code unit from the console, or None at the end of input."""
         if self._unread is not None:
-            unit, self._unread = self._unread, None
-            return unit
-        buffer = ctypes.create_unicode_buffer(1)
+            event, self._unread = self._unread, None
+            return event
+        record = InputRecord()
         count = wintypes.DWORD()
-        if not self._kernel32.ReadConsoleW(self._input, buffer, 1, ctypes.pointer(count), None) or not count.value:
-            return None
-        return buffer[0]
+        while True:
+            if (
+                not self._kernel32.ReadConsoleInputW(self._input, ctypes.pointer(record), 1, ctypes.pointer(count))
+                or not count.value
+            ):
+                return None
+            if record.EventType != _KEY_EVENT:
+                continue
+            key_event = record.Event.KeyEvent
+            if not key_event.bKeyDown:
+                continue
+            if key_event.uChar.UnicodeChar:
+                return chr(key_event.uChar.UnicodeChar)
+            if (special := _WINDOWS_VIRTUAL_KEYS.get(key_event.wVirtualKeyCode)) is not None:
+                return special
 
     def _join_surrogates(self, high: str) -> str:
-        low = self._read_unit()
-        if low is not None and _LOW_SURROGATES[0] <= low <= _LOW_SURROGATES[1]:
+        low = self._read_event()
+        if low is not None and len(low) == 1 and _LOW_SURROGATES[0] <= low <= _LOW_SURROGATES[1]:
             return (high + low).encode("utf-16-le", "surrogatepass").decode("utf-16-le")
         self._unread = low
         return high
@@ -806,7 +916,7 @@ if sys.platform == "win32":  # pragma: no cover - needs a Windows console
             "GetConsoleMode": (bool_, [handle, ctypes.POINTER(dword)]),
             "SetConsoleMode": (bool_, [handle, dword]),
             "FlushConsoleInputBuffer": (bool_, [handle]),
-            "ReadConsoleW": (bool_, [handle, wintypes.LPWSTR, dword, ctypes.POINTER(dword), wintypes.LPVOID]),
+            "ReadConsoleInputW": (bool_, [handle, ctypes.POINTER(InputRecord), dword, ctypes.POINTER(dword)]),
             "WriteConsoleW": (bool_, [handle, wintypes.LPCWSTR, dword, ctypes.POINTER(dword), wintypes.LPVOID]),
             "FillConsoleOutputCharacterW": (bool_, [handle, wintypes.WCHAR, dword, coord, ctypes.POINTER(dword)]),
         }

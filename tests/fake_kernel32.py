@@ -27,10 +27,32 @@ INVALID_HANDLE_VALUE = 2**64 - 1
 ENABLE_ECHO_INPUT = 0x0004
 ENABLE_LINE_INPUT = 0x0002
 DEFAULT_INPUT_MODE = 0x01F7  # processed, line and echo input, mouse, insert, quick edit, extended flags, auto position
+KEY_EVENT = 0x0001
+FOCUS_EVENT = 0x0010
 _REDIRECTED_OUTPUT = 7
 _REDIRECTED_INPUT = 8
 _ORIGINAL = 11
 _CONSOLE_INPUT = 12
+
+
+@dataclass(frozen=True)
+class ConsoleEvent:
+    """One Windows console ``INPUT_RECORD`` queued in ``FakeKernel32``."""
+
+    event_type: int = KEY_EVENT
+    key_down: bool = True
+    virtual_key: int = 0
+    char_code: int = 0
+
+
+def key_event(char: str = "", *, virtual_key: int = 0, key_down: bool = True) -> ConsoleEvent:
+    """Build a console ``KEY_EVENT`` record for a character code unit or virtual key."""
+    return ConsoleEvent(
+        event_type=KEY_EVENT,
+        key_down=key_down,
+        virtual_key=virtual_key,
+        char_code=ord(char) if char else 0,
+    )
 
 
 @dataclass
@@ -64,6 +86,7 @@ class FakeKernel32:
     reports_hidden_input: bool = True
     input_mode: int = DEFAULT_INPUT_MODE
     typed: str = ""
+    events: list[ConsoleEvent] = field(default_factory=list)
     while_waiting: dict[int, Callable[[], None]] = field(default_factory=dict)
     writes_console: bool = True
     write_limit: int = 2**31
@@ -78,8 +101,9 @@ class FakeKernel32:
     def __post_init__(self) -> None:
         self.buffers[_ORIGINAL] = ScreenBuffer(cursor=self.original_cursor, window=self.window)
         encoded = self.typed.encode("utf-16-le", "surrogatepass")
-        self._typed_units = deque(
-            encoded[i : i + 2].decode("utf-16-le", "surrogatepass") for i in range(0, len(encoded), 2)
+        typed_units = (encoded[i : i + 2].decode("utf-16-le", "surrogatepass") for i in range(0, len(encoded), 2))
+        self._events: deque[ConsoleEvent] = deque(
+            [*self.events] if self.events else (key_event(unit) for unit in typed_units)
         )
 
     @property
@@ -100,7 +124,11 @@ class FakeKernel32:
 
     @property
     def unread(self) -> str:
-        return "".join(self._typed_units)
+        return "".join(
+            chr(event.char_code)
+            for event in self._events
+            if event.event_type == KEY_EVENT and event.key_down and event.char_code
+        )
 
     @property
     def units_read(self) -> int:
@@ -147,19 +175,28 @@ class FakeKernel32:
     def FlushConsoleInputBuffer(self, handle: int) -> int:
         if handle != _CONSOLE_INPUT:
             return 0
-        self._typed_units.clear()
+        self._events.clear()
         return 1
 
-    def ReadConsoleW(self, handle: int, buffer, count: int, read, control) -> int:
+    def ReadConsoleInputW(self, handle: int, buffer, length: int, events_read) -> int:
         if handle != _CONSOLE_INPUT:
             return 0
         if (event := self.while_waiting.pop(self._units_read, None)) is not None:
             event()
-        if not self._typed_units:
+        if not self._events or length < 1:
             return 0
-        buffer[0] = self._typed_units.popleft()
-        self._units_read += 1
-        read.contents.value = 1
+        next_event = self._events.popleft()
+        record = buffer.contents
+        record.EventType = next_event.event_type
+        record.Event.KeyEvent.bKeyDown = int(next_event.key_down)
+        record.Event.KeyEvent.wRepeatCount = 1
+        record.Event.KeyEvent.wVirtualKeyCode = next_event.virtual_key
+        record.Event.KeyEvent.wVirtualScanCode = 0
+        record.Event.KeyEvent.uChar.UnicodeChar = next_event.char_code
+        record.Event.KeyEvent.dwControlKeyState = 0
+        if next_event.event_type == KEY_EVENT and next_event.key_down:
+            self._units_read += 1
+        events_read.contents.value = 1
         return 1
 
     def WriteConsoleW(self, handle: int, text: str, count: int, written, reserved) -> int:
