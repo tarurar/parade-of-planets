@@ -114,11 +114,13 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
             ("Epoch: ", "2026"),
             ("Gravitational constant: ", CONSTANT),
             ("Phases for epoch 2026: ", "24,9,9"),
+            ("Phases for epoch 2027: ", ""),
         ],
         "Orbital model: 02\n"
         "Epoch: 2026\n"
         "Gravitational constant: \n"
-        'Phases for epoch 2026: 24,9,9\nObservation results\n\nEpoch 2026    "cat"\n' + RESULTS_FOOTER,
+        'Phases for epoch 2026: 24,9,9\nPhases for epoch 2027: \nObservation results\n\nEpoch 2026    "cat"\n'
+        + RESULTS_FOOTER,
     ),
 }
 

@@ -36,7 +36,7 @@ OBSERVATIONS: dict[str, tuple[list[str], list[str]]] = {
         ["02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat"],
         ["Epoch 2026    Orbital model 02", "January     24", "February     9", "March        9"],
     ),
-    "read": (["02", "2026", CAFE_UNDER_STARS, "24,9,9"], ['Epoch 2026    "cat"']),
+    "read": (["02", "2026", CAFE_UNDER_STARS, "24,9,9", ""], ['Epoch 2026    "cat"']),
 }
 REFERENCE_EPOCH_RESULTS = {(CAFE_UNDER_STARS.encode(), 2026): CAFE_UNDER_STARS_2026}
 NEW_OBSERVATIONS = ["observe", "chart"]

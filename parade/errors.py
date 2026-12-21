@@ -9,12 +9,27 @@ from __future__ import annotations
 
 from typing import Literal
 
-PhaseRejection = Literal["impossible", "silent"]
+MONTHS = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+PhaseRejection = Literal["impossible", "silent", "empty"]
 TerminalProtection = Literal["alternate_screen", "hidden_input"]
 
 _PHASE_REJECTION_MESSAGES: dict[PhaseRejection, str] = {
-    "impossible": "Cycle {cycle} has no such day. Check the date on the ephemeris.",
-    "silent": "Cycle {cycle} has a silent phase that represents no celestial body.",
+    "impossible": "Cycle {cycle} ({month}) has no such day. Check the date on the ephemeris.",
+    "silent": "Cycle {cycle} ({month}) has a silent phase that represents no celestial body.",
+    "empty": "Cycle {cycle} ({month}) is empty. Enter a day.",
 }
 
 _LOST_PROTECTION_MESSAGES: dict[TerminalProtection, str] = {
@@ -43,7 +58,7 @@ class InvalidPhaseError(ParadeError, ValueError):
     """The phase is not an available day of its cycle. The message names the cycle, never the day."""
 
     def __init__(self, cycle: int, reason: PhaseRejection) -> None:
-        super().__init__(_PHASE_REJECTION_MESSAGES[reason].format(cycle=cycle))
+        super().__init__(_PHASE_REJECTION_MESSAGES[reason].format(cycle=cycle, month=MONTHS[cycle - 1]))
         self.cycle = cycle
         self.reason = reason
 

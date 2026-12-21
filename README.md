@@ -114,7 +114,16 @@ parade read
 ```
 
 Enter `02`, `2026`, the hidden gravitational constant and the marked
-phases from January onward, `24,9,9`:
+phases from January onward, `24,9,9`, without month numbers or leading
+zeroes. Press Enter on the empty line to open the results:
+
+```text
+Orbital model: 02
+Epoch: 2026
+Gravitational constant:
+Phases for epoch 2026: 24,9,9
+Phases for epoch 2027:
+```
 
 ```text
 Observation results
@@ -124,8 +133,10 @@ Epoch 2026    "cat"
 Press Enter to exit
 ```
 
-Quotation marks show where the constellation starts and ends, so leading
-and trailing voids stay visible.
+Press Enter again to dismiss the results and restore the previous
+screen. With the same constant in epoch `2027`, entering `16,25,4` also
+reads `"cat"`. Quotation marks show where the constellation starts and
+ends, so leading and trailing voids stay visible.
 
 ### Observe one celestial body
 

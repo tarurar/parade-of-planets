@@ -24,30 +24,19 @@ from parade.constant import (
     normalize_gravitational_constant_text,
     validate_new_gravitational_constant,
 )
-from parade.errors import ParadeError, WeakGravitationalConstantError
-from parade.model02 import MAX_CYCLE, parse_orbital_model, validate_cycle, validate_epoch, validate_phase
+from parade.errors import MONTHS, InvalidPhaseError, ParadeError, WeakGravitationalConstantError
+from parade.model02 import MAX_CYCLE, MAX_EPOCH, parse_orbital_model, validate_cycle, validate_epoch, validate_phase
 from parade.observatory import chart_constellation, interpret_phase, observe_phase, read_constellation_chart
 from parade.terminal import ProtectedTerminal
 
-_MONTHS = (
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-)
 _WHOLE_NUMBER = re.compile(r"[0-9]{1,9}")
 
 _ENTER_ONE_BODY = "Enter one celestial body: a lowercase letter from a to z, or a space for a void."
 _ENTER_CONSTELLATION = "Enter one to twelve celestial bodies: lowercase letters from a to z, or spaces for voids."
-_ENTER_PHASES = "Enter one to twelve marked days separated by commas, such as 24,9,9."
+_ENTER_PHASES = (
+    "A chart holds at most 12 positions. Enter one to twelve marked days separated by commas, such as 24,9,9."
+)
+_VIEW_RESULTS_ON_EMPTY_LINE = "Press Enter on an empty line to view results."
 _CONSTANTS_DIFFER = "Gravitational constants do not match. Enter both again."
 _EPOCH_REMINDER = "Use a different epoch for each new constellation observed with the same gravitational constant."
 
@@ -85,7 +74,7 @@ def run_chart(terminal: ProtectedTerminal) -> None:
     if constellation is None:
         return
     chart = chart_constellation(constellation, epoch, constant, orbital_model=model)
-    rows = [f"{_MONTHS[cycle - 1]:<12}{phase:>2}" for cycle, phase in chart]
+    rows = [f"{MONTHS[cycle - 1]:<12}{phase:>2}" for cycle, phase in chart]
     show_observation_results(terminal, [f"Epoch {epoch:04d}    Orbital model {model}", *rows])
 
 
@@ -98,6 +87,8 @@ def run_read(terminal: ProtectedTerminal) -> None:
     if phases is None:
         return
     constellation = read_constellation_chart(phases, epoch, constant, orbital_model=model)
+    if epoch < MAX_EPOCH:
+        _ask(terminal, f"Phases for epoch {epoch + 1:04d}: ", _empty_line)
     show_observation_results(terminal, [f'Epoch {epoch:04d}    "{constellation}"'])
 
 
@@ -213,13 +204,21 @@ def _constellation(entry: str) -> str | None:
     return entry
 
 
+def _empty_line(entry: str) -> None:
+    if entry:
+        raise ParadeError(_VIEW_RESULTS_ON_EMPTY_LINE)
+
+
 def _phases(entry: str, epoch: int, model: str) -> list[int] | None:
     if not entry:
         return None
     fields = entry.split(",")
     if len(fields) > MAX_CYCLE:
         raise ParadeError(_ENTER_PHASES)
-    return [
-        validate_phase(_whole_number(field), epoch, cycle, orbital_model=model)
-        for cycle, field in enumerate(fields, start=1)
-    ]
+    return [_parse_phase_field(field, epoch, cycle, model) for cycle, field in enumerate(fields, start=1)]
+
+
+def _parse_phase_field(field: str, epoch: int, cycle: int, model: str) -> int:
+    if not field:
+        raise InvalidPhaseError(cycle, "empty")
+    return validate_phase(_whole_number(field), epoch, cycle, orbital_model=model)

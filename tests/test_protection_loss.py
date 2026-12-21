@@ -84,11 +84,13 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
             ("Epoch: ", "2026"),
             ("Gravitational constant: ", CONSTANT),
             ("Phases for epoch 2026: ", "24,9,9"),
+            ("Phases for epoch 2027: ", ""),
         ],
         "Orbital model: 02\n"
         "Epoch: 2026\n"
         "Gravitational constant: \n"
         "Phases for epoch 2026: 24,9,9\n"
+        "Phases for epoch 2027: \n"
         "Observation results\n\n"
         'Epoch 2026    "cat"\n' + RESULTS_FOOTER,
     ),
@@ -178,7 +180,7 @@ class TestLossDuringEntry:
         _, backend = _lost_during_entry(capsys, command, index, loss)
 
         assert list(backend.keys) == [*_typed(entries[index:]), "ENTER"][1:]
-        assert calculations == []
+        assert calculations == ([2026] if command == "read" and entries[index][0] == "Phases for epoch 2027: " else [])
         assert backend.unprotected_reads == 0
 
     @pytest.mark.parametrize(("command", "index", "loss"), _losses_during_entries(LOSSES))
@@ -209,10 +211,12 @@ class TestLossDuringCalculation:
         assert outcome.status == 1
         assert outcome.stderr == LOST_MESSAGES[loss]
         assert outcome.stdout == ""
-        assert backend.screen == transcript.removesuffix(_results(transcript))
+        after_calculation = "Phases for epoch 2027: \n" if command == "read" else ""
+        expected_keys = ["ENTER", "ENTER"] if command == "read" else ["ENTER"]
+        assert backend.screen == transcript.removesuffix(after_calculation + _results(transcript))
         assert backend.erasures == 0
         assert backend.normal_screen == ""
-        assert list(backend.keys) == ["ENTER"]
+        assert list(backend.keys) == expected_keys
 
 
 class TestLossWhileViewingResults:
@@ -264,7 +268,7 @@ class TestWindowsConsoleLossDuringEntry:
 
         assert console.units_read == len(_console_typing(entries[:index])) + 1
         assert console.unread == ""
-        assert calculations == []
+        assert calculations == ([2026] if command == "read" and entries[index][0] == "Phases for epoch 2027: " else [])
 
     @pytest.mark.parametrize(("command", "index", "loss"), _losses_during_entries(list(CONSOLE_LOSSES)))
     def test_shows_nothing_more_and_restores_the_console(self, capsys, epoch_calculations, command, index, loss):
