@@ -34,7 +34,6 @@ RESULTS_FOOTER = "\nPress Enter to exit"
 EXCESS_POSITIONS = (
     "A chart holds at most 12 positions. Enter one to twelve marked days separated by commas, such as 24,9,9.\n"
 )
-VIEW_RESULTS_PROMPT = "Press Enter on an empty line to view results.\n"
 VERDICT_WORDS = ("wrong", "incorrect", "mismatch", "verified", "original constant", "recognize")
 SENTINEL = "99sentinel"
 
@@ -243,7 +242,7 @@ class TestEmptyLineAndResultsFlow:
         assert outcome.screen.endswith("Phases for epoch 2027: \n" + _results('Epoch 2026    "cat"'))
         assert epoch_key_spy == [(CAFE_UNDER_STARS.encode(), 2026)]
 
-    def test_non_empty_entry_at_end_prompt_does_not_consume_next_epoch(
+    def test_non_empty_entry_at_next_epoch_reads_next_chart(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]]
     ) -> None:
         keys = [*keystrokes("02", "2026", CAFE_UNDER_STARS, "24,9,9", "16,25,4", ""), "ENTER"]
@@ -251,15 +250,14 @@ class TestEmptyLineAndResultsFlow:
         outcome = _run_read_cli(capsys, keys)
 
         assert outcome.status == 0
-        assert outcome.screen == (
-            "Orbital model: 02\nEpoch: 2026\nGravitational constant: \n"
-            "Phases for epoch 2026: 24,9,9\n"
-            f"Phases for epoch 2027: 16,25,4\n{VIEW_RESULTS_PROMPT}"
-            "Phases for epoch 2027: \n" + _results('Epoch 2026    "cat"')
-        )
-        assert "16,25,4" not in VIEW_RESULTS_PROMPT
-        assert "2027" not in outcome.screen.split("Observation results")[1]
-        assert epoch_key_spy == [(CAFE_UNDER_STARS.encode(), 2026)]
+        results = outcome.screen.split("Observation results\n\n", 1)[1]
+        lines = results.splitlines()
+        assert lines[0] == 'Epoch 2026    "cat"'
+        assert lines[1].startswith('Epoch 2027    "') and lines[1].endswith('"')
+        assert len(lines[1].removeprefix('Epoch 2027    "').removesuffix('"')) == 3
+        assert "2028" not in results
+        assert outcome.screen.endswith(RESULTS_FOOTER)
+        assert epoch_key_spy == [(CAFE_UNDER_STARS.encode(), 2026), (CAFE_UNDER_STARS.encode(), 2027)]
 
     def test_empty_line_on_first_prompt_exits_without_results_or_argon2(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]]
