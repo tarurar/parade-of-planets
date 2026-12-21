@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
+from typing import Final, Literal
 
 from parade.catalog import CONSTELLATION_CATALOG, validate_celestial_body
 from parade.constant import (
@@ -40,6 +41,8 @@ from parade.observatory import (
     read_constellation_chart,
 )
 from parade.terminal import ProtectedTerminal
+
+MISSING_CHART: Final[Literal["-"]] = "-"
 
 _WHOLE_NUMBER = re.compile(r"[0-9]{1,9}")
 
@@ -99,8 +102,11 @@ def run_read(terminal: ProtectedTerminal) -> None:
         phases = prompt_phases(terminal, epoch, model)
         if phases is None:
             break
-        constellation = read_constellation_chart(phases, epoch, constant, orbital_model=model)
-        rows.append(f'Epoch {epoch:04d}    "{constellation}"')
+        if phases == MISSING_CHART:
+            rows.append(f"Epoch {epoch:04d}    [missing]")
+        else:
+            constellation = read_constellation_chart(phases, epoch, constant, orbital_model=model)
+            rows.append(f'Epoch {epoch:04d}    "{constellation}"')
         epoch += 1
     if rows:
         show_observation_results(terminal, rows)
@@ -158,8 +164,11 @@ def prompt_constellation(terminal: ProtectedTerminal, epoch: int) -> str | None:
     return _ask(terminal, f"Constellation for epoch {epoch:04d}: ", _constellation, hidden=True)
 
 
-def prompt_phases(terminal: ProtectedTerminal, epoch: int, model: str) -> list[int | str] | None:
-    """Ask for the marked days of one chart, starting in January. An empty line ends input and gives None."""
+def prompt_phases(terminal: ProtectedTerminal, epoch: int, model: str) -> list[int | str] | Literal["-"] | None:
+    """Ask for the marked days of one chart, starting in January.
+
+    A lone ``"-"`` reserves a missing chart. An empty line ends input and gives None.
+    """
     return _ask(terminal, f"Phases for epoch {epoch:04d}: ", lambda entry: _phases(entry, epoch, model))
 
 
@@ -220,9 +229,11 @@ def _constellation(entry: str) -> str | None:
     return entry
 
 
-def _phases(entry: str, epoch: int, model: str) -> list[int | str] | None:
+def _phases(entry: str, epoch: int, model: str) -> list[int | str] | Literal["-"] | None:
     if not entry:
         return None
+    if entry == MISSING_CHART:
+        return MISSING_CHART
     fields = entry.split(",")
     if len(fields) > MAX_CYCLE:
         raise ParadeError(_ENTER_PHASES)
