@@ -23,6 +23,9 @@ print = ["reportlab>=4.0"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--cov=parade --cov-report=term-missing --cov-fail-under=90"
+markers = [
+    "release: full cross-platform compatibility checks using the real 2 GiB Argon2id profile",
+]
 
 [tool.coverage.run]
 omit = ["parade/cli.py", "parade/__main__.py", "parade/print/cli.py"]

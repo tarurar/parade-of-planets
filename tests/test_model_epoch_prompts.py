@@ -8,6 +8,7 @@ start the calculation.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -17,9 +18,13 @@ from parade import observatory
 from parade.session import run_chart, run_interpret, run_observe, run_read
 from parade.terminal import ProtectedTerminal
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
-from tests.pty_harness import TerminalSession, VirtualTerminal
 from tests.test_cli import ENTRY_POINTS, OPENING
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
+
+if sys.platform != "win32":
+    from tests.pty_harness import TerminalSession, VirtualTerminal
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
 RUNS: dict[str, Callable[[ProtectedTerminal], None]] = {
     "observe": run_observe,
@@ -258,6 +263,7 @@ def _shows(prompt: str) -> Callable[[VirtualTerminal], bool]:
     return lambda shown: shown.alternate_screen.endswith(prompt)
 
 
+@posix_only
 class TestAtTheTerminal:
     @pytest.mark.parametrize("command", COMMANDS)
     @pytest.mark.parametrize(("model", "epoch"), [("2", "0001"), ("02", "9999")])

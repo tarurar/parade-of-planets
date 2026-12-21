@@ -11,6 +11,7 @@ that stop at a correction or an unsupported character never reach it.
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,9 +24,13 @@ from parade.observatory import interpret_phase
 from parade.session import run_interpret
 from parade.terminal import ProtectedTerminal
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
-from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
 from tests.test_cli import ENTRY_POINTS
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026, CAFE_UNDER_STARS_DECOMPOSED
+
+if sys.platform != "win32":
+    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
 SHELL = "observer@fictional-observatory:~$ "
 RESULTS_FOOTER = "\nPress Enter to exit"
@@ -338,6 +343,7 @@ def _cancel_at_the_terminal(
     return TerminalReading(status, terminal)
 
 
+@posix_only
 class TestAtTheTerminal:
     @pytest.mark.parametrize(
         ("model", "constant", "cycle", "phase", "row"),
