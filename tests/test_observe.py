@@ -39,7 +39,7 @@ from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026, CAFE_UNDER_STARS_DECOMPOSED
 
 if sys.platform != "win32":
-    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
+    from tests.pty_harness import TerminalSession, VirtualTerminal, assert_protected_requests
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
@@ -518,8 +518,7 @@ class TestAtTheTerminal:
             "Celestial body: \n" + _results(f"Epoch 2026    Cycle 1    Phase {phase}")
         )
         assert observation.terminal.erasures == [True]
-        requests = observation.terminal.alternate_screen_requests
-        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+        assert_protected_requests(observation.terminal.alternate_screen_requests, min_rechecks=8)
         assert observation.terminal.normal_screen == SHELL
         assert _files(workspace) == []
 

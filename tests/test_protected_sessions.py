@@ -12,7 +12,13 @@ from pathlib import Path
 
 import pytest
 
-from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal, run_in_terminal, termios
+from tests.pty_harness import (
+    TerminalSession,
+    VirtualTerminal,
+    assert_protected_requests,
+    run_in_terminal,
+    termios,
+)
 from tests.test_cli import (
     ALTERNATE_SCREEN_REQUIRED,
     COMMANDS,
@@ -218,8 +224,7 @@ class TestCompleteObservation:
         assert observation.terminal.alternate_screen == transcript
         assert observation.terminal.erasures == ([] if command == "chart" else [True])
         assert observation.terminal.normal_screen == SHELL
-        requests = observation.terminal.alternate_screen_requests
-        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+        assert_protected_requests(observation.terminal.alternate_screen_requests, min_rechecks=6)
         assert not observation.terminal.on_alternate_screen
         assert _files(workspace) == {}
 

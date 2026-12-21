@@ -27,7 +27,6 @@ from argon2.low_level import Type
 
 from parade import model02
 from parade.cli import main
-from parade.errors import MONTHS
 from parade.terminal import PosixTerminalBackend
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
 from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
@@ -36,9 +35,8 @@ from tests.test_observatory import CAFE_UNDER_STARS
 from tests.test_session import BODY_CORRECTION, CONSTELLATION_CORRECTION
 
 if sys.platform != "win32":
-    from tests.pty_harness import TerminalDevice, TerminalSession, VirtualTerminal, termios
+    from tests.pty_harness import TerminalDevice, TerminalSession, VirtualTerminal, assert_protected_requests, termios
     from tests.test_interpret_cli import SHELL, _environment, _files, _type_entries
-    from tests.test_terminal_restore import _rechecked
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 linux_only = pytest.mark.skipif(sys.platform != "linux", reason="needs an enforced address-space limit")
@@ -51,12 +49,28 @@ TYPEAHEAD = "fictional-typeahead-42"
 ONE_GIB = 1 << 30
 
 
+_MONTHS = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+
+
 def _impossible(cycle: int) -> str:
-    return f"Cycle {cycle} ({MONTHS[cycle - 1]}) has no such day. Check the date on the ephemeris.\n"
+    return f"Cycle {cycle} ({_MONTHS[cycle - 1]}) has no such day. Check the date on the ephemeris.\n"
 
 
 def _silent(cycle: int) -> str:
-    return f"Cycle {cycle} ({MONTHS[cycle - 1]}) has a silent phase that represents no celestial body.\n"
+    return f"Cycle {cycle} ({_MONTHS[cycle - 1]}) has a silent phase that represents no celestial body.\n"
 
 
 def _model_02_profile(salt: bytes) -> dict[str, object]:
@@ -277,7 +291,7 @@ class TestComputerShortOfMemory:
         assert status == 1
         assert terminal.alternate_screen == observation.corrected + observation.shown
         assert terminal.normal_screen == SHELL + INSUFFICIENT_MEMORY
-        assert terminal.alternate_screen_requests == _rechecked(terminal.alternate_screen_requests)
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=5)
         assert lflag & termios.ECHO
         assert lflag & termios.ICANON
         assert _files(workspace) == []

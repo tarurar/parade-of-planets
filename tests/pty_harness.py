@@ -49,7 +49,7 @@ _QUIET = 0.1
 _POLL_INTERVAL = 0.05
 
 
-def assert_protected_requests(requests: Sequence[str], *, min_rechecks: int = 0) -> None:
+def assert_protected_requests(requests: Sequence[str], *, min_rechecks: int = 1) -> None:
     """Assert an alternate-screen sequence opened with enter+query, rechecked with queries only, and left."""
     assert len(requests) >= 3 + min_rechecks
     assert requests[0] == ENTER

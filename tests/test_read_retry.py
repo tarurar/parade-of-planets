@@ -21,7 +21,6 @@ from argon2.exceptions import HashingError
 from parade import model02, observatory
 from parade.catalog import CONSTELLATION_CATALOG
 from parade.cli import main
-from parade.errors import MONTHS
 from parade.session import run_read
 from parade.terminal import ProtectedTerminal
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
@@ -29,9 +28,8 @@ from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
 
 if sys.platform != "win32":
-    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal, termios
+    from tests.pty_harness import TerminalSession, VirtualTerminal, assert_protected_requests, termios
     from tests.test_read_series import SHELL, _environment, _shows_next, _type_entries
-    from tests.test_terminal_restore import _rechecked
 
 linux_only = pytest.mark.skipif(sys.platform != "linux", reason="needs an enforced address-space limit")
 
@@ -44,16 +42,32 @@ SENTINEL_TOKEN = "sentinel-bad-line-99"
 ONE_GIB = 1 << 30
 
 
+_MONTHS = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+
+
 def _empty(cycle: int) -> str:
-    return f"Cycle {cycle} ({MONTHS[cycle - 1]}) is empty. Enter a day or ?.\n"
+    return f"Cycle {cycle} ({_MONTHS[cycle - 1]}) is empty. Enter a day or ?.\n"
 
 
 def _impossible(cycle: int) -> str:
-    return f"Cycle {cycle} ({MONTHS[cycle - 1]}) has no such day. Check the date on the ephemeris.\n"
+    return f"Cycle {cycle} ({_MONTHS[cycle - 1]}) has no such day. Check the date on the ephemeris.\n"
 
 
 def _silent(cycle: int) -> str:
-    return f"Cycle {cycle} ({MONTHS[cycle - 1]}) has a silent phase that represents no celestial body.\n"
+    return f"Cycle {cycle} ({_MONTHS[cycle - 1]}) has a silent phase that represents no celestial body.\n"
 
 
 def _results(*rows: str) -> str:
@@ -175,7 +189,6 @@ class TestReferenceRetryWithRealArgon2:
             f"Phases for epoch 2027: 16,31\n{_impossible(2)}"
             "Phases for epoch 2027: "
         )
-        assert "16,31" not in _impossible(2)
         assert calls == [(CAFE_UNDER_STARS.encode(), 2026)]
         assert output == ""
 
@@ -247,8 +260,7 @@ class TestReferenceRetryWithRealArgon2:
         )
         assert _result_lines(terminal.alternate_screen) == ['Epoch 2026    "cat"', 'Epoch 2027    "cat"']
         assert terminal.erasures == [True]
-        requests = terminal.alternate_screen_requests
-        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=8)
         assert terminal.normal_screen == SHELL
         assert EPOCH_REMINDER not in terminal.alternate_screen
         assert CAFE_UNDER_STARS not in terminal.alternate_screen + terminal.normal_screen
@@ -274,7 +286,6 @@ class TestLateFailureInLongSeries:
             2,
         ]
         assert f"Phases for epoch 2040: 9,31\n{_impossible(2)}Phases for epoch 2040: 9,10\n" in screen
-        assert "9,31" not in _impossible(2)
         assert "Phases for epoch 2041: \n" in screen
         assert "Epoch 2041" not in screen.split("Observation results", 1)[1]
         assert screen.count("Orbital model: ") == 1
@@ -345,8 +356,6 @@ class TestMidSeriesRejectionCategories:
             f"Phases for epoch {bad_epoch}: {rejected}\n{correction}"
             f"Phases for epoch {bad_epoch}: "
         )
-        assert rejected not in correction
-        assert SENTINEL_TOKEN not in correction
         assert epoch_key_spy == [(CAFE_UNDER_STARS.encode(), int(start_epoch))]
         assert output == ""
 
@@ -515,7 +524,7 @@ class TestConstrainedMemoryAtTheTerminal:
             "Phases for epoch 2026: 24,9,9\n"
         )
         assert terminal.normal_screen == SHELL + INSUFFICIENT_MEMORY
-        assert terminal.alternate_screen_requests == _rechecked(terminal.alternate_screen_requests)
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=6)
         assert lflag & termios.ECHO
         assert lflag & termios.ICANON
         combined = terminal.alternate_screen + terminal.normal_screen

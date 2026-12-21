@@ -19,7 +19,6 @@ from pathlib import Path
 import pytest
 
 from parade import observatory
-from parade.errors import MONTHS
 from parade.observatory import chart_constellation
 from parade.session import run_chart
 from parade.terminal import ProtectedTerminal
@@ -28,7 +27,7 @@ from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
 
 if sys.platform != "win32":
-    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
+    from tests.pty_harness import TerminalSession, VirtualTerminal, assert_protected_requests
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
@@ -126,7 +125,17 @@ class TestReferenceSeries:
         assert screen.count("Epoch: ") == 1
         assert screen.count("Gravitational constant: ") == 1
         assert screen.count("Confirm gravitational constant: ") == 1
-        for unused_month in MONTHS[3:]:
+        for unused_month in (
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ):
             assert unused_month not in screen
         assert "Mo Tu We" not in screen
         assert "Epoch 2028    Orbital model" not in screen
@@ -181,15 +190,24 @@ class TestReferenceSeries:
         assert terminal.alternate_screen.count("Orbital model: ") == 1
         assert terminal.alternate_screen.count("Gravitational constant: ") == 1
         assert terminal.alternate_screen.count("Confirm gravitational constant: ") == 1
-        for unused_month in MONTHS[3:]:
+        for unused_month in (
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ):
             assert unused_month not in terminal.alternate_screen
         assert "Mo Tu We" not in terminal.alternate_screen
         assert "Epoch 2028    Orbital model" not in terminal.alternate_screen
         assert "cat" not in terminal.alternate_screen + terminal.normal_screen
         assert CAFE_UNDER_STARS not in terminal.alternate_screen + terminal.normal_screen
         assert terminal.erasures == []
-        requests = terminal.alternate_screen_requests
-        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=10)
         assert terminal.normal_screen == SHELL
         assert list(workspace.rglob("*")) == []
 

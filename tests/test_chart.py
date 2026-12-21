@@ -25,7 +25,6 @@ import parade
 from parade import observatory
 from parade.cli import main
 from parade.errors import (
-    MONTHS,
     InvalidConstellationError,
     InvalidEpochError,
     InvalidOrbitalModelError,
@@ -41,7 +40,7 @@ from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026, CAFE_UNDER_STARS_DECOMPOSED
 
 if sys.platform != "win32":
-    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
+    from tests.pty_harness import TerminalSession, VirtualTerminal, assert_protected_requests
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
@@ -288,7 +287,19 @@ class TestRunChartSession:
             f"{COPY_CHECK_PROMPT}\n"
             "Constellation for epoch 2027: \n"
         )
-        for month in MONTHS[1:]:
+        for month in (
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ):
             assert month not in outcome.screen
         assert "Mo Tu We" not in outcome.screen
         assert CAFE_UNDER_STARS not in outcome.screen + outcome.output
@@ -310,7 +321,20 @@ class TestRunChartSession:
         lines = results_body.splitlines()
         assert lines[0] == "Epoch 2026    Orbital model 02"
         assert len(lines[1:]) == 12
-        assert [line.split()[0] for line in lines[1:]] == list(MONTHS)
+        assert [line.split()[0] for line in lines[1:]] == [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ]
         assert "Mo Tu We" not in outcome.screen
         assert constellation not in outcome.screen + outcome.output
         assert CAFE_UNDER_STARS not in outcome.screen + outcome.output
@@ -419,14 +443,23 @@ class TestChartAtTheTerminal:
             f"Constellation for epoch {epoch}: \n"
             f"Epoch {epoch}    Orbital model 02\n{chart_rows}{COPY_CHECK_PROMPT}\n{next_prompt}\n"
         )
-        for unused_month in MONTHS[3:]:
+        for unused_month in (
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ):
             assert unused_month not in terminal.alternate_screen
         assert "Mo Tu We" not in terminal.alternate_screen
         assert "cat" not in terminal.alternate_screen + terminal.normal_screen
         assert CAFE_UNDER_STARS not in terminal.alternate_screen + terminal.normal_screen
         assert terminal.erasures == []
-        requests = terminal.alternate_screen_requests
-        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=8)
         assert terminal.normal_screen == SHELL
         assert list(workspace.rglob("*")) == []
 

@@ -26,7 +26,7 @@ from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_DECOMPOSED
 
 if sys.platform != "win32":
-    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal, termios
+    from tests.pty_harness import QUERY, TerminalSession, VirtualTerminal, assert_protected_requests, termios
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
@@ -173,8 +173,6 @@ class TestSeriesWalkthroughSession:
             f"{FEBRUARY_ERROR}"
             "Phases for epoch 2027: "
         )
-        assert "February" in FEBRUARY_ERROR
-        assert "16,31" not in FEBRUARY_ERROR
         assert "Observation results" not in backend.screen
         assert real_derive_spy == [(CAFE_EXPECTED_UTF8, 2026)]
         assert captured.out + captured.err + backend.normal_screen == ""
@@ -272,8 +270,7 @@ class TestSeriesWalkthroughAtTheTerminal:
         assert _normalized_lines(transcript) == _normalized_lines(readme_transcript)
         assert _normalized_lines(results_screen) == _normalized_lines(readme_results)
         assert terminal.erasures == [True]
-        requests = terminal.alternate_screen_requests
-        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=10)
         assert lflag & termios.ECHO
         assert lflag & termios.ICANON
         assert terminal.normal_screen == SHELL

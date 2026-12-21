@@ -22,7 +22,7 @@ import pytest
 
 from parade import observatory
 from parade.cli import main
-from parade.errors import MONTHS, InvalidConstellationError, InvalidPhaseError
+from parade.errors import InvalidConstellationError, InvalidPhaseError
 from parade.observatory import chart_constellation, interpret_phase, observe_phase, read_constellation_chart
 from parade.session import run_chart, run_read
 from parade.terminal import ProtectedTerminal
@@ -31,7 +31,7 @@ from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026, CAFE_UNDER_STARS_DECOMPOSED
 
 if sys.platform != "win32":
-    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
+    from tests.pty_harness import TerminalSession, VirtualTerminal, assert_protected_requests
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
@@ -63,8 +63,24 @@ def _results(*rows: str) -> str:
     return "Observation results\n\n" + "".join(f"{row}\n" for row in rows) + RESULTS_FOOTER
 
 
+_MONTHS = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+
+
 def _chart_rows(phases: list[int]) -> list[str]:
-    return [f"{MONTHS[cycle - 1]:<12}{phase:>2}" for cycle, phase in enumerate(phases, start=1)]
+    return [f"{_MONTHS[cycle - 1]:<12}{phase:>2}" for cycle, phase in enumerate(phases, start=1)]
 
 
 def _chart_output(epoch: str, model: str, phases: list[int]) -> str:
@@ -279,7 +295,7 @@ class TestVoidSessionsFakeTerminal:
             + f"{COPY_CHECK_PROMPT}\n"
             + "Constellation for epoch 2027: \n"
         )
-        for unused_month in MONTHS[len(expected_days) :]:
+        for unused_month in _MONTHS[len(expected_days) :]:
             assert unused_month not in outcome.screen
         assert CAFE_UNDER_STARS not in outcome.screen + outcome.output
         assert outcome.output == ""
@@ -512,12 +528,11 @@ class TestVoidsAtTheTerminal:
             + f"{COPY_CHECK_PROMPT}\n"
             + f"{next_prompt}\n"
         )
-        for unused_month in MONTHS[len(expected_days) :]:
+        for unused_month in _MONTHS[len(expected_days) :]:
             assert unused_month not in terminal.alternate_screen
         assert CAFE_UNDER_STARS not in terminal.alternate_screen + terminal.normal_screen
         assert terminal.erasures == []
-        requests = terminal.alternate_screen_requests
-        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=8)
         assert terminal.normal_screen == SHELL
         assert list(workspace.rglob("*")) == []
 
@@ -566,8 +581,7 @@ class TestVoidsAtTheTerminal:
         )
         assert CAFE_UNDER_STARS not in terminal.alternate_screen + terminal.normal_screen
         assert terminal.erasures == [True]
-        requests = terminal.alternate_screen_requests
-        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=8)
         assert terminal.normal_screen == SHELL
         assert list(workspace.rglob("*")) == []
 

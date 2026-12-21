@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from parade import observatory
-from parade.errors import MONTHS, UnsupportedUnicodeError
+from parade.errors import UnsupportedUnicodeError
 from parade.observatory import interpret_phase
 from parade.session import run_interpret
 from parade.terminal import ProtectedTerminal
@@ -28,7 +28,7 @@ from tests.test_cli import ENTRY_POINTS
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026, CAFE_UNDER_STARS_DECOMPOSED
 
 if sys.platform != "win32":
-    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
+    from tests.pty_harness import TerminalSession, VirtualTerminal, assert_protected_requests
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
@@ -66,12 +66,28 @@ MARCH_2026_SILENT = [13, 18, 27, 29]
 MARCH_9_2026_FICTIONAL_RESULT = "q"
 
 
+_MONTHS = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+
+
 def _impossible(cycle: int) -> str:
-    return f"Cycle {cycle} ({MONTHS[cycle - 1]}) has no such day. Check the date on the ephemeris.\n"
+    return f"Cycle {cycle} ({_MONTHS[cycle - 1]}) has no such day. Check the date on the ephemeris.\n"
 
 
 def _silent(cycle: int) -> str:
-    return f"Cycle {cycle} ({MONTHS[cycle - 1]}) has a silent phase that represents no celestial body.\n"
+    return f"Cycle {cycle} ({_MONTHS[cycle - 1]}) has a silent phase that represents no celestial body.\n"
 
 
 def _results(row: str) -> str:
@@ -372,8 +388,7 @@ class TestAtTheTerminal:
             + _results(row)
         )
         assert reading.terminal.erasures == [True]
-        requests = reading.terminal.alternate_screen_requests
-        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+        assert_protected_requests(reading.terminal.alternate_screen_requests, min_rechecks=6)
         assert reading.terminal.normal_screen == SHELL
         assert _files(workspace) == []
 

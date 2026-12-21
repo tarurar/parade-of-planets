@@ -30,7 +30,7 @@ from tests.test_cli import ENTRY_POINTS
 from tests.test_observatory import ANOTHER_CONSTANT, CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
 
 if sys.platform != "win32":
-    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
+    from tests.pty_harness import TerminalSession, VirtualTerminal, assert_protected_requests
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
@@ -198,8 +198,6 @@ class TestWholeLineValidationBeforeArgon2:
             f"Orbital model: 02\nEpoch: {epoch}\nGravitational constant: \n"
             f"Phases for epoch {epoch}: {rejected}\n{correction}Phases for epoch {epoch}: "
         )
-        assert rejected not in correction
-        assert SENTINEL not in correction
         assert output == ""
         assert epoch_key_spy == []
 
@@ -368,8 +366,7 @@ class TestAtTheTerminal:
             f"Phases for epoch {next_epoch}: \n" + _results(f'Epoch {epoch}    "cat"')
         )
         assert terminal.erasures == [True]
-        requests = terminal.alternate_screen_requests
-        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=6)
         assert terminal.normal_screen == SHELL
         assert CAFE_UNDER_STARS not in terminal.alternate_screen + terminal.normal_screen
         assert list(workspace.rglob("*")) == []

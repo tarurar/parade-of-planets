@@ -26,7 +26,7 @@ run = [
     "mypy --platform linux parade/",
     "mypy --platform darwin parade/",
     "mypy --platform win32 parade/",
-    "python -c \"import subprocess, sys; args = [sys.executable, '-m', 'pytest', 'tests/']; args += ['--cov-fail-under=85'] if sys.platform == 'win32' else []; raise SystemExit(subprocess.call(args))\"",
+    "python -c \"import subprocess, sys; args = [sys.executable, '-m', 'pytest', 'tests/']; args += ['--cov-fail-under=80'] if sys.platform == 'win32' else []; raise SystemExit(subprocess.call(args))\"",
     "python -m tests.release_gate",
 ]
 

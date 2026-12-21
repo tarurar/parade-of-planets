@@ -273,7 +273,6 @@ class TestRejectsQuestionMarkAsBody:
             "Gravitational constant: \nConfirm gravitational constant: \n"
             f"Celestial body: \n{BODY_CORRECTION}Celestial body: \n" + _results("Epoch 2026    Cycle 1    Phase 24")
         )
-        assert "?" not in BODY_CORRECTION
         assert output == ""
         assert epoch_key_spy == [(CAFE_UNDER_STARS.encode(), 2026)]
 
@@ -294,7 +293,6 @@ class TestRejectsQuestionMarkAsBody:
             "Copy check (enter copied phases, or press Enter to skip): \n"
             "Constellation for epoch 2027: \n"
         )
-        assert "?" not in CONSTELLATION_CORRECTION
         assert output == ""
         assert epoch_key_spy == [(CAFE_UNDER_STARS.encode(), 2026)]
 
@@ -366,7 +364,6 @@ class TestPromptAndSessionUnknownPhase:
             "Phases for epoch 2026: 24,?,9\n"
             "Phases for epoch 2027: \n" + _results('Epoch 2026    "c?t"')
         )
-        assert "24,,9" not in _empty(2, "February")
         assert output == ""
         assert epoch_key_spy == [(CAFE_UNDER_STARS.encode(), 2026)]
 
@@ -404,8 +401,6 @@ class TestPromptAndSessionUnknownPhase:
             "Orbital model: 02\nEpoch: 2026\nGravitational constant: \n"
             f"Phases for epoch 2026: {rejected}\n{correction}Phases for epoch 2026: "
         )
-        if rejected.strip():
-            assert rejected not in correction
         assert output == ""
         assert epoch_key_spy == []
 

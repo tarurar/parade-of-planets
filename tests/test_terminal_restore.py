@@ -32,9 +32,6 @@ from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
 
 if sys.platform != "win32":
     from tests.pty_harness import (
-        ENTER,
-        LEAVE,
-        QUERY,
         TerminalDevice,
         TerminalSession,
         VirtualTerminal,
@@ -339,11 +336,6 @@ class TestFailedRestoration:
 
 
 INTERPRET_TYPED = f"02\r2026\r3\r{CONSTANT}\r9\r"
-
-
-def _rechecked(requests: list[str]) -> list[str]:
-    """The switch and its confirmation, a check again before each text shown and key used, then the way back."""
-    return [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
 
 
 @posix_only

@@ -30,6 +30,7 @@ if sys.platform != "win32":
         TerminalDevice,
         TerminalSession,
         VirtualTerminal,
+        assert_protected_requests,
         run_in_terminal,
         termios,
     )
@@ -135,7 +136,7 @@ class TestPosixTerminal:
         assert capsys.readouterr().err == OBSERVATION_CANCELLED
         # Each text shown confirms the alternate screen again: the reminder, if any, and the first prompt.
         rechecks = [QUERY for shown in (OPENING[command], FIRST_PROMPT) if shown]
-        assert terminal.alternate_screen_requests == [ENTER, QUERY, *rechecks, LEAVE]
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=len(rechecks))
         assert terminal.alternate_screen == OPENING[command] + FIRST_PROMPT
         assert terminal.normal_screen == SHELL
         assert not terminal.on_alternate_screen

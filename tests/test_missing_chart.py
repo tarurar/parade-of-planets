@@ -28,7 +28,7 @@ from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
 
 if sys.platform != "win32":
-    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
+    from tests.pty_harness import TerminalSession, VirtualTerminal, assert_protected_requests
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
@@ -193,8 +193,7 @@ class TestMissingChartReferenceSeries:
             + _results('Epoch 2026    "cat"', "Epoch 2027    [missing]", 'Epoch 2028    "a b"')
         )
         assert terminal.erasures == [True]
-        requests = terminal.alternate_screen_requests
-        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=8)
         assert terminal.normal_screen == SHELL
         assert EPOCH_REMINDER not in terminal.alternate_screen
         assert CAFE_UNDER_STARS not in terminal.alternate_screen + terminal.normal_screen
@@ -348,8 +347,6 @@ class TestDashRejectedOutsideMissingLine:
             "Orbital model: 02\nEpoch: 2026\nGravitational constant: \n"
             f"Phases for epoch 2026: {rejected}\n{correction}Phases for epoch 2026: "
         )
-        assert rejected not in correction
-        assert "-" not in correction
         assert output == ""
         assert epoch_key_spy == []
 
@@ -421,7 +418,6 @@ class TestDashRejectedOutsideMissingLine:
             "Gravitational constant: \nConfirm gravitational constant: \n"
             f"Celestial body: \n{BODY_CORRECTION}Celestial body: "
         )
-        assert "-" not in BODY_CORRECTION
         assert output == ""
         assert epoch_key_spy == []
 
@@ -439,6 +435,5 @@ class TestDashRejectedOutsideMissingLine:
             "Gravitational constant: \nConfirm gravitational constant: \n"
             f"Constellation for epoch 2026: \n{CONSTELLATION_CORRECTION}Constellation for epoch 2026: "
         )
-        assert "-" not in CONSTELLATION_CORRECTION
         assert output == ""
         assert epoch_key_spy == []

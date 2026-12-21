@@ -8,7 +8,15 @@ import sysconfig
 
 import pytest
 
-from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal, run_in_terminal
+from tests.pty_harness import (
+    ENTER,
+    LEAVE,
+    QUERY,
+    TerminalSession,
+    VirtualTerminal,
+    assert_protected_requests,
+    run_in_terminal,
+)
 from tests.test_cli import (
     ALTERNATE_SCREEN_REQUIRED,
     COMMANDS,
@@ -52,7 +60,7 @@ class TestConfirmedAlternateScreen:
 
         # Each text shown confirms the alternate screen again: the reminder, if any, and the first prompt.
         rechecks = [QUERY for shown in (OPENING[command], FIRST_PROMPT) if shown]
-        assert terminal.alternate_screen_requests == [ENTER, QUERY, *rechecks, LEAVE]
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=len(rechecks))
         assert not terminal.on_alternate_screen
         assert terminal.alternate_screen == OPENING[command] + FIRST_PROMPT
         assert terminal.normal_screen == SHELL + OBSERVATION_CANCELLED
@@ -143,7 +151,8 @@ class TestEntryPointsAgree:
         module_status = cancel_at_first_prompt([*ENTRY_POINTS["module"](), "observe"], module, cwd=tmp_path)
 
         assert installed_status == module_status
-        assert installed.alternate_screen_requests == module.alternate_screen_requests
+        assert_protected_requests(installed.alternate_screen_requests, min_rechecks=2)
+        assert_protected_requests(module.alternate_screen_requests, min_rechecks=2)
         assert installed.alternate_screen == module.alternate_screen
         assert installed.normal_screen == module.normal_screen
 

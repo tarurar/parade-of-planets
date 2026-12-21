@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-import inspect
 import math
 import os
 import re
@@ -213,7 +212,6 @@ class ProtectedTerminal:
         self._active = False
         self._poll_interval = poll_interval
         self._screen_check_every = max(1, math.ceil(screen_check_interval / max(poll_interval, 1e-9)))
-        self._accepts_timeout = _read_key_accepts_timeout(backend)
 
     def __enter__(self) -> Self:
         try:
@@ -362,11 +360,7 @@ class ProtectedTerminal:
         idle_polls = 0
         while True:
             self._require_active()
-            key = (
-                self._backend.read_key(timeout=self._poll_interval)
-                if self._accepts_timeout
-                else self._backend.read_key()
-            )
+            key = self._backend.read_key(timeout=self._poll_interval)
             if key is not None:
                 if key == CTRL_C:
                     raise KeyboardInterrupt
@@ -395,15 +389,6 @@ class ProtectedTerminal:
             self._backend.restore_input()
         finally:
             self._backend.leave_alternate_screen()
-
-
-def _read_key_accepts_timeout(backend: TerminalBackend) -> bool:
-    """Compatibility guard for backends or test doubles whose ``read_key`` takes no arguments."""
-    try:
-        inspect.signature(backend.read_key).bind(timeout=0.0)
-    except (TypeError, ValueError):
-        return False
-    return True
 
 
 def _wrapped_lines(text: str, screen_cols: int) -> int:

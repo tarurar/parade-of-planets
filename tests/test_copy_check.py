@@ -28,7 +28,7 @@ from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
 
 if sys.platform != "win32":
-    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal, termios
+    from tests.pty_harness import TerminalSession, VirtualTerminal, assert_protected_requests, termios
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
@@ -554,8 +554,7 @@ class TestCopyCheckAtTheTerminal:
         assert "cat" not in terminal.alternate_screen + terminal.normal_screen
         assert CAFE_UNDER_STARS not in terminal.alternate_screen + terminal.normal_screen
         assert terminal.erasures == []
-        requests = terminal.alternate_screen_requests
-        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=10)
         assert terminal.normal_screen == SHELL
         assert lflag & termios.ECHO
         assert lflag & termios.ICANON

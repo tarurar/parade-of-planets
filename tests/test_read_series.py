@@ -27,7 +27,7 @@ from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
 
 if sys.platform != "win32":
-    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
+    from tests.pty_harness import TerminalSession, VirtualTerminal, assert_protected_requests
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
@@ -165,8 +165,7 @@ class TestReferenceSeries:
             "Phases for epoch 2028: \n" + _results('Epoch 2026    "cat"', 'Epoch 2027    "cat"')
         )
         assert terminal.erasures == [True]
-        requests = terminal.alternate_screen_requests
-        assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
+        assert_protected_requests(terminal.alternate_screen_requests, min_rechecks=8)
         assert terminal.normal_screen == SHELL
         assert EPOCH_REMINDER not in terminal.alternate_screen
         assert CAFE_UNDER_STARS not in terminal.alternate_screen + terminal.normal_screen
