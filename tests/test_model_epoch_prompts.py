@@ -54,7 +54,7 @@ REFERENCE_OBSERVATIONS: dict[str, tuple[list[str], list[str]]] = {
         [CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat"],
         ["Epoch 2026    Orbital model 02", "January     24", "February     9", "March        9"],
     ),
-    "read": ([CAFE_UNDER_STARS, "24,9,9"], ['Epoch 2026    "cat"']),
+    "read": ([CAFE_UNDER_STARS, "24,9,9", ""], ['Epoch 2026    "cat"']),
 }
 
 # January 0001 leaves days 12, 20, 21 and 29 silent, and January 9999 days 1, 17, 24 and 30,
@@ -133,7 +133,7 @@ def _boundary_entries(command: str, epoch: int) -> tuple[list[str], str]:
             [CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat"],
             f"Epoch {epoch:04d}    Orbital model 02\nJanuary     ",
         ),
-        "read": ([CAFE_UNDER_STARS, day], f'Epoch {epoch:04d}    "'),
+        "read": ([CAFE_UNDER_STARS, day, *([""] if epoch < 9999 else [])], f'Epoch {epoch:04d}    "'),
     }[command]
 
 

@@ -61,7 +61,7 @@ ENTRIES = {
     "observe": ["02", "2026", "1", CONSTANT, CONSTANT, "c"],
     "interpret": ["02", "2026", "3", CONSTANT, "9"],
     "chart": ["02", "2026", CONSTANT, CONSTANT, "cat"],
-    "read": ["02", "2026", CONSTANT, "24,9,9"],
+    "read": ["02", "2026", CONSTANT, "24,9,9", ""],
 }
 COMMANDS = list(ENTRIES)
 

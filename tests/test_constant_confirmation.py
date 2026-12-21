@@ -230,9 +230,9 @@ class TestReadingConstant:
             ),
             (
                 "read",
-                ["02", "2026", "abc", "24,9,9"],
-                "Orbital model: 02\nEpoch: 2026\nGravitational constant: \nPhases for epoch 2026: 24,9,9\n"
-                + _results('Epoch 2026    "cat"'),
+                ["02", "2026", "abc", "24,9,9", ""],
+                "Orbital model: 02\nEpoch: 2026\nGravitational constant: \n"
+                "Phases for epoch 2026: 24,9,9\nPhases for epoch 2027: \n" + _results('Epoch 2026    "cat"'),
             ),
         ],
     )

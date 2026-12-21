@@ -187,12 +187,12 @@ class TestReadingWithARepetitiveConstant:
 
     @pytest.mark.parametrize(("constant", "constant_bytes"), PREVIOUSLY_USED)
     def test_read_asks_once_and_reads_the_chart(self, capsys, epoch_calculations, constant, constant_bytes):
-        session = _session(capsys, "read", keystrokes("02", "2026", constant, "24,9,9") + DISMISS)
+        session = _session(capsys, "read", keystrokes("02", "2026", constant, "24,9,9", "") + DISMISS)
 
         assert session.status == 0
         assert session.screen == (
-            "Orbital model: 02\nEpoch: 2026\nGravitational constant: \nPhases for epoch 2026: 24,9,9\n"
-            + _results('Epoch 2026    "cat"')
+            "Orbital model: 02\nEpoch: 2026\nGravitational constant: \n"
+            "Phases for epoch 2026: 24,9,9\nPhases for epoch 2027: \n" + _results('Epoch 2026    "cat"')
         )
         assert epoch_calculations == [(constant_bytes, 2026)]
 

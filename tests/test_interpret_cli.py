@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from parade import observatory
-from parade.errors import UnsupportedUnicodeError
+from parade.errors import MONTHS, UnsupportedUnicodeError
 from parade.observatory import interpret_phase
 from parade.session import run_interpret
 from parade.terminal import ProtectedTerminal
@@ -62,11 +62,11 @@ MARCH_9_2026_FICTIONAL_RESULT = "q"
 
 
 def _impossible(cycle: int) -> str:
-    return f"Cycle {cycle} has no such day. Check the date on the ephemeris.\n"
+    return f"Cycle {cycle} ({MONTHS[cycle - 1]}) has no such day. Check the date on the ephemeris.\n"
 
 
 def _silent(cycle: int) -> str:
-    return f"Cycle {cycle} has a silent phase that represents no celestial body.\n"
+    return f"Cycle {cycle} ({MONTHS[cycle - 1]}) has a silent phase that represents no celestial body.\n"
 
 
 def _results(row: str) -> str:

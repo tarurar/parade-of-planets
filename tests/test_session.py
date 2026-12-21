@@ -24,7 +24,9 @@ EPOCH_CORRECTION = "Epoch must be a year from 0001 through 9999.\n"
 CYCLE_CORRECTION = "Cycle must be a month from 1 through 12.\n"
 BODY_CORRECTION = "Enter one celestial body: a lowercase letter from a to z, or a space for a void.\n"
 CONSTELLATION_CORRECTION = "Enter one to twelve celestial bodies: lowercase letters from a to z, or spaces for voids.\n"
-PHASES_CORRECTION = "Enter one to twelve marked days separated by commas, such as 24,9,9.\n"
+PHASES_CORRECTION = (
+    "A chart holds at most 12 positions. Enter one to twelve marked days separated by commas, such as 24,9,9.\n"
+)
 RESULTS_FOOTER = "\nPress Enter to exit"
 DISMISS = ["ENTER"]
 
@@ -121,11 +123,11 @@ class TestInterpret:
     @pytest.mark.parametrize(
         ("entry", "correction"),
         [
-            ("5", "Cycle 1 has a silent phase that represents no celestial body.\n"),
-            ("32", "Cycle 1 has no such day. Check the date on the ephemeris.\n"),
-            ("0", "Cycle 1 has no such day. Check the date on the ephemeris.\n"),
-            ("x", "Cycle 1 has no such day. Check the date on the ephemeris.\n"),
-            ("", "Cycle 1 has no such day. Check the date on the ephemeris.\n"),
+            ("5", "Cycle 1 (January) has a silent phase that represents no celestial body.\n"),
+            ("32", "Cycle 1 (January) has no such day. Check the date on the ephemeris.\n"),
+            ("0", "Cycle 1 (January) has no such day. Check the date on the ephemeris.\n"),
+            ("x", "Cycle 1 (January) has no such day. Check the date on the ephemeris.\n"),
+            ("", "Cycle 1 (January) has no such day. Check the date on the ephemeris.\n"),
         ],
     )
     def test_invalid_phase_is_corrected_before_the_epoch_calculation(
@@ -179,28 +181,29 @@ class TestChart:
 @pytest.mark.usefixtures("epoch_calculations")
 class TestRead:
     def test_shows_the_constellation_in_quotes(self, capsys):
-        session = _session(capsys, "read", keystrokes("02", "2026", CAFE_UNDER_STARS, "24,9,9") + DISMISS)
+        session = _session(capsys, "read", keystrokes("02", "2026", CAFE_UNDER_STARS, "24,9,9", "") + DISMISS)
 
         assert session.status == 0
         assert session.screen == (
             "Orbital model: 02\n"
             "Epoch: 2026\n"
             "Gravitational constant: \n"
-            "Phases for epoch 2026: 24,9,9\n" + _results('Epoch 2026    "cat"')
+            "Phases for epoch 2026: 24,9,9\n"
+            "Phases for epoch 2027: \n" + _results('Epoch 2026    "cat"')
         )
 
     @pytest.mark.parametrize(
         ("entry", "correction"),
         [
-            ("24,31,9", "Cycle 2 has no such day. Check the date on the ephemeris.\n"),
-            ("5,9,9", "Cycle 1 has a silent phase that represents no celestial body.\n"),
+            ("24,31,9", "Cycle 2 (February) has no such day. Check the date on the ephemeris.\n"),
+            ("5,9,9", "Cycle 1 (January) has a silent phase that represents no celestial body.\n"),
             ("1,1,1,1,1,1,1,1,1,1,1,1,1", PHASES_CORRECTION),
         ],
     )
     def test_invalid_line_is_corrected_before_the_epoch_calculation(
         self, capsys, epoch_calculations, entry, correction
     ):
-        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, entry, "24,9,9") + DISMISS
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, entry, "24,9,9", "") + DISMISS
 
         session = _session(capsys, "read", keys)
 
@@ -271,7 +274,7 @@ class TestPrivacy:
             ("observe", ["02", "2026", "1", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c"]),
             ("interpret", ["02", "2026", "3", CAFE_UNDER_STARS, "9"]),
             ("chart", ["02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat"]),
-            ("read", ["02", "2026", CAFE_UNDER_STARS, "24,9,9"]),
+            ("read", ["02", "2026", CAFE_UNDER_STARS, "24,9,9", ""]),
         ],
     )
     def test_nothing_leaves_the_alternate_screen(self, capsys, command, entries):
@@ -292,7 +295,7 @@ class TestPrivacy:
             "observe": ["02", "2026", "1", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c"],
             "interpret": ["02", "2026", "3", CAFE_UNDER_STARS, "9"],
             "chart": ["02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat"],
-            "read": ["02", "2026", CAFE_UNDER_STARS, "24,9,9"],
+            "read": ["02", "2026", CAFE_UNDER_STARS, "24,9,9", ""],
         }[command]
 
         session = _session(capsys, command, keystrokes(*entries) + DISMISS)
@@ -323,7 +326,7 @@ class TestEndings:
 
     @pytest.mark.usefixtures("epoch_calculations")
     def test_cancelling_the_results_restores_the_terminal(self, capsys):
-        session = _session(capsys, "read", [*keystrokes("02", "2026", CAFE_UNDER_STARS, "24,9,9"), "CTRL_C"])
+        session = _session(capsys, "read", [*keystrokes("02", "2026", CAFE_UNDER_STARS, "24,9,9", ""), "CTRL_C"])
 
         assert session.status == 130
         assert session.stderr == OBSERVATION_CANCELLED

@@ -27,6 +27,7 @@ from argon2.low_level import Type
 
 from parade import model02
 from parade.cli import main
+from parade.errors import MONTHS
 from parade.terminal import PosixTerminalBackend
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
 from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
@@ -51,11 +52,11 @@ ONE_GIB = 1 << 30
 
 
 def _impossible(cycle: int) -> str:
-    return f"Cycle {cycle} has no such day. Check the date on the ephemeris.\n"
+    return f"Cycle {cycle} ({MONTHS[cycle - 1]}) has no such day. Check the date on the ephemeris.\n"
 
 
 def _silent(cycle: int) -> str:
-    return f"Cycle {cycle} has a silent phase that represents no celestial body.\n"
+    return f"Cycle {cycle} ({MONTHS[cycle - 1]}) has a silent phase that represents no celestial body.\n"
 
 
 def _model_02_profile(salt: bytes) -> dict[str, object]:
