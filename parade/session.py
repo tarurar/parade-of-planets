@@ -36,7 +36,6 @@ _ENTER_CONSTELLATION = "Enter one to twelve celestial bodies: lowercase letters 
 _ENTER_PHASES = (
     "A chart holds at most 12 positions. Enter one to twelve marked days separated by commas, such as 24,9,9."
 )
-_VIEW_RESULTS_ON_EMPTY_LINE = "Press Enter on an empty line to view results."
 _CONSTANTS_DIFFER = "Gravitational constants do not match. Enter both again."
 _EPOCH_REMINDER = "Use a different epoch for each new constellation observed with the same gravitational constant."
 
@@ -79,17 +78,20 @@ def run_chart(terminal: ProtectedTerminal) -> None:
 
 
 def run_read(terminal: ProtectedTerminal) -> None:
-    """Show the constellation that a chart's marked phases represent."""
+    """Show the constellations represented by consecutive charts' marked phases."""
     model = prompt_orbital_model(terminal)
     epoch = prompt_epoch(terminal)
     constant = prompt_gravitational_constant(terminal)
-    phases = prompt_phases(terminal, epoch, model)
-    if phases is None:
-        return
-    constellation = read_constellation_chart(phases, epoch, constant, orbital_model=model)
-    if epoch < MAX_EPOCH:
-        _ask(terminal, f"Phases for epoch {epoch + 1:04d}: ", _empty_line)
-    show_observation_results(terminal, [f'Epoch {epoch:04d}    "{constellation}"'])
+    rows: list[str] = []
+    while epoch <= MAX_EPOCH:
+        phases = prompt_phases(terminal, epoch, model)
+        if phases is None:
+            break
+        constellation = read_constellation_chart(phases, epoch, constant, orbital_model=model)
+        rows.append(f'Epoch {epoch:04d}    "{constellation}"')
+        epoch += 1
+    if rows:
+        show_observation_results(terminal, rows)
 
 
 def prompt_orbital_model(terminal: ProtectedTerminal) -> str:
@@ -202,11 +204,6 @@ def _constellation(entry: str) -> str | None:
     if len(entry) > MAX_CYCLE or any(body not in CONSTELLATION_CATALOG for body in entry):
         raise ParadeError(_ENTER_CONSTELLATION)
     return entry
-
-
-def _empty_line(entry: str) -> None:
-    if entry:
-        raise ParadeError(_VIEW_RESULTS_ON_EMPTY_LINE)
 
 
 def _phases(entry: str, epoch: int, model: str) -> list[int] | None:
