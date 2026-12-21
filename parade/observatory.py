@@ -8,6 +8,7 @@ from collections.abc import Sequence
 
 from parade.catalog import validate_celestial_body
 from parade.constant import normalize_gravitational_constant
+from parade.errors import InvalidConstellationError
 from parade.model02 import (
     MAX_CYCLE,
     ORBITAL_MODEL_02,
@@ -49,9 +50,7 @@ def chart_constellation(
     """Return one (cycle, phase) pair per celestial body, starting in January."""
     parse_orbital_model(orbital_model)
     validate_epoch(epoch)
-    _validate_position_count(len(constellation), "Constellation")
-    for body in constellation:
-        validate_celestial_body(body)
+    _validate_constellation(constellation)
     epoch_key = _epoch_key(constant, epoch, orbital_model)
     return [
         (cycle, pair_cycle(epoch_key, epoch, cycle, orbital_model=orbital_model)[0][body])
@@ -73,6 +72,17 @@ def read_constellation_chart(
         pair_cycle(epoch_key, epoch, cycle, orbital_model=orbital_model)[1][phase]
         for cycle, phase in enumerate(phases, start=1)
     )
+
+
+def _validate_constellation(constellation: str) -> None:
+    if not constellation:
+        raise InvalidConstellationError("Constellation must have one to twelve positions.", reason="empty")
+    if len(constellation) > MAX_CYCLE:
+        raise InvalidConstellationError(
+            "Constellation must have one to twelve positions.", reason="count", position=MAX_CYCLE + 1
+        )
+    for body in constellation:
+        validate_celestial_body(body)
 
 
 def _validate_position_count(count: int, subject: str) -> None:

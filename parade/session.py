@@ -24,7 +24,13 @@ from parade.constant import (
     normalize_gravitational_constant_text,
     validate_new_gravitational_constant,
 )
-from parade.errors import MONTHS, InvalidPhaseError, ParadeError, WeakGravitationalConstantError
+from parade.errors import (
+    MONTHS,
+    InvalidConstellationError,
+    InvalidPhaseError,
+    ParadeError,
+    WeakGravitationalConstantError,
+)
 from parade.model02 import MAX_CYCLE, MAX_EPOCH, parse_orbital_model, validate_cycle, validate_epoch, validate_phase
 from parade.observatory import chart_constellation, interpret_phase, observe_phase, read_constellation_chart
 from parade.terminal import ProtectedTerminal
@@ -199,8 +205,10 @@ def _celestial_body(entry: str) -> str:
 def _constellation(entry: str) -> str | None:
     if not entry:
         return None
-    if len(entry) > MAX_CYCLE or any(body not in CONSTELLATION_CATALOG for body in entry):
-        raise ParadeError(_ENTER_CONSTELLATION)
+    if len(entry) > MAX_CYCLE:
+        raise InvalidConstellationError(_ENTER_CONSTELLATION, reason="count", position=MAX_CYCLE + 1)
+    if any(body not in CONSTELLATION_CATALOG for body in entry):
+        raise InvalidConstellationError(_ENTER_CONSTELLATION, reason="invalid_body")
     return entry
 
 
