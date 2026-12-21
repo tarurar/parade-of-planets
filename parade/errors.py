@@ -29,7 +29,7 @@ TerminalProtection = Literal["alternate_screen", "hidden_input"]
 _PHASE_REJECTION_MESSAGES: dict[PhaseRejection, str] = {
     "impossible": "Cycle {cycle} ({month}) has no such day. Check the date on the ephemeris.",
     "silent": "Cycle {cycle} ({month}) has a silent phase that represents no celestial body.",
-    "empty": "Cycle {cycle} ({month}) is empty. Enter a day.",
+    "empty": "Cycle {cycle} ({month}) is empty. Enter a day or ?.",
 }
 
 _LOST_PROTECTION_MESSAGES: dict[TerminalProtection, str] = {

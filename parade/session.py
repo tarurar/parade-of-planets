@@ -32,7 +32,13 @@ from parade.errors import (
     WeakGravitationalConstantError,
 )
 from parade.model02 import MAX_CYCLE, MAX_EPOCH, parse_orbital_model, validate_cycle, validate_epoch, validate_phase
-from parade.observatory import chart_constellation, interpret_phase, observe_phase, read_constellation_chart
+from parade.observatory import (
+    UNKNOWN_PHASE,
+    chart_constellation,
+    interpret_phase,
+    observe_phase,
+    read_constellation_chart,
+)
 from parade.terminal import ProtectedTerminal
 
 _WHOLE_NUMBER = re.compile(r"[0-9]{1,9}")
@@ -150,7 +156,7 @@ def prompt_constellation(terminal: ProtectedTerminal, epoch: int) -> str | None:
     return _ask(terminal, f"Constellation for epoch {epoch:04d}: ", _constellation, hidden=True)
 
 
-def prompt_phases(terminal: ProtectedTerminal, epoch: int, model: str) -> list[int] | None:
+def prompt_phases(terminal: ProtectedTerminal, epoch: int, model: str) -> list[int | str] | None:
     """Ask for the marked days of one chart, starting in January. An empty line ends input and gives None."""
     return _ask(terminal, f"Phases for epoch {epoch:04d}: ", lambda entry: _phases(entry, epoch, model))
 
@@ -217,7 +223,7 @@ def _empty_line(entry: str) -> None:
         raise ParadeError(_VIEW_RESULTS_ON_EMPTY_LINE)
 
 
-def _phases(entry: str, epoch: int, model: str) -> list[int] | None:
+def _phases(entry: str, epoch: int, model: str) -> list[int | str] | None:
     if not entry:
         return None
     fields = entry.split(",")
@@ -226,7 +232,9 @@ def _phases(entry: str, epoch: int, model: str) -> list[int] | None:
     return [_parse_phase_field(field, epoch, cycle, model) for cycle, field in enumerate(fields, start=1)]
 
 
-def _parse_phase_field(field: str, epoch: int, cycle: int, model: str) -> int:
+def _parse_phase_field(field: str, epoch: int, cycle: int, model: str) -> int | str:
     if not field:
         raise InvalidPhaseError(cycle, "empty")
+    if field == UNKNOWN_PHASE:
+        return UNKNOWN_PHASE
     return validate_phase(_whole_number(field), epoch, cycle, orbital_model=model)
