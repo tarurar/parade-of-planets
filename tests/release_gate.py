@@ -31,9 +31,29 @@ REQUIRED_PLATFORMS: tuple[str, ...] = ("linux", "darwin", "win32")
 _RELEASE_MODULE = "tests/test_model02_release.py"
 _REFERENCE_EPOCHS: tuple[int, ...] = (2026, 2027, 2028, 2029)
 _REFERENCE_VARIANTS: tuple[str, ...] = ("model-02-nfc", "model-02-nfd", "model-2-str-nfc", "model-2-int-nfd")
+_INDIVIDUAL_OBSERVATIONS: tuple[str, ...] = (
+    "2026-jan-1-void",
+    "2026-jan-24-c",
+    "2026-jan-31-u",
+    "2026-feb-9-a",
+    "2026-mar-9-t",
+    "2028-feb-20-leap-void",
+    "2029-jan-4-leading-void",
+    "2029-dec-21-trailing-void",
+)
+_SILENT_CASES: tuple[str, ...] = ("0001-01", "1900-02", "2000-02", "2026-01", "2028-02", "9999-12")
+_SILENT_CONSTANTS: tuple[str, ...] = (
+    r"caf\xe9 under stars",
+    r"cafe\u0301 under stars",
+    "violet tide over quiet harbors",
+)
 
 REQUIRED_RELEASE_TESTS: tuple[str, ...] = (
     f"{_RELEASE_MODULE}::TestModel02ProfileAndNormalization::test_argon2id_constants_match_rfc9106_profile",
+    f"{_RELEASE_MODULE}::TestModel02ProfileAndNormalization"
+    "::test_nfc_and_nfd_reference_constants_produce_exact_16_chars_and_17_bytes",
+    f"{_RELEASE_MODULE}::TestModel02ProfileAndNormalization"
+    "::test_unassigned_code_point_is_rejected_without_echo_or_argon2",
     *(
         f"{_RELEASE_MODULE}::TestModel02ReferenceObservations"
         f"::test_charting_matches_fixed_reference_dates_with_real_2gib_argon2[{epoch}-{variant}]"
@@ -46,7 +66,17 @@ REQUIRED_RELEASE_TESTS: tuple[str, ...] = (
         for epoch in _REFERENCE_EPOCHS
         for variant in _REFERENCE_VARIANTS
     ),
+    *(
+        f"{_RELEASE_MODULE}::TestModel02ReferenceObservations"
+        f"::test_individual_observe_and_interpret_agree_with_reference_literals[{case}]"
+        for case in _INDIVIDUAL_OBSERVATIONS
+    ),
     f"{_RELEASE_MODULE}::TestModel02ReferenceObservations::test_unknown_phase_in_2026_preserves_alignment",
+    *(
+        f"{_RELEASE_MODULE}::TestFixedCalendarChecks::test_fixed_silent_phases_match_and_skip_argon2[{case}-{constant}]"
+        for case in _SILENT_CASES
+        for constant in _SILENT_CONSTANTS
+    ),
     f"{_RELEASE_MODULE}::TestFixedCalendarChecks::test_century_leap_year_rules_for_1900_and_2000",
     f"{_RELEASE_MODULE}::TestCrossPlatformSessionsRelease::test_observe_session_matches_reference_without_disclosure",
     f"{_RELEASE_MODULE}::TestCrossPlatformSessionsRelease::test_interpret_session_matches_reference_without_disclosure",

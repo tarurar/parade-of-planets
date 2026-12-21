@@ -104,12 +104,59 @@ class TestEvaluateReleaseSummary:
 
     def test_rejects_partial_selection_missing_full_2gib_reference_tests(self) -> None:
         sole_test = (REQUIRED_RELEASE_TESTS[0],)
-        summary = ReleaseSummary("linux", "Linux", "3.13.0", 0, 1, 1, 71, 0, 0, 0, sole_test)
+        summary = ReleaseSummary("linux", "Linux", "3.13.0", 0, 1, 1, 73, 0, 0, 0, sole_test)
 
         reasons = evaluate_release_summary(summary)
 
         assert any("deselected" in reason.lower() for reason in reasons)
         assert any("missing" in reason.lower() and "required release" in reason.lower() for reason in reasons)
+
+    @pytest.mark.parametrize(
+        "omitted",
+        [
+            pytest.param(
+                "tests/test_model02_release.py::TestModel02ProfileAndNormalization"
+                "::test_unassigned_code_point_is_rejected_without_echo_or_argon2",
+                id="unassigned-unicode",
+            ),
+            pytest.param(
+                "tests/test_model02_release.py::TestFixedCalendarChecks"
+                r"::test_fixed_silent_phases_match_and_skip_argon2[2026-01-caf\xe9 under stars]",
+                id="fixed-silent-phase",
+            ),
+            pytest.param(
+                "tests/test_model02_release.py::TestModel02ReferenceObservations"
+                "::test_individual_observe_and_interpret_agree_with_reference_literals[2026-jan-24-c]",
+                id="individual-observation",
+            ),
+        ],
+    )
+    def test_rejects_omitting_any_required_release_case_even_with_zero_deselections(self, omitted: str) -> None:
+        incomplete = tuple(nodeid for nodeid in REQUIRED_RELEASE_TESTS if nodeid != omitted)
+        summary = ReleaseSummary(
+            "linux", "Linux", "3.13.0", 0, len(incomplete), len(incomplete), 0, 0, 0, 0, incomplete
+        )
+
+        reasons = evaluate_release_summary(summary)
+
+        assert any(omitted in reason for reason in reasons)
+
+    def test_required_manifest_covers_every_collected_release_test(self) -> None:
+        collected: list[str] = []
+
+        class _CollectOnly:
+            def pytest_collection_finish(self, session: pytest.Session) -> None:
+                collected.extend(item.nodeid for item in session.items)
+
+        exit_code = pytest.main(
+            ["tests/test_model02_release.py", "-m", "release", "--collect-only", "-q", "--no-cov"],
+            plugins=[_CollectOnly()],
+        )
+
+        assert exit_code == 0
+        assert len(REQUIRED_RELEASE_TESTS) == 74
+        assert len(set(REQUIRED_RELEASE_TESTS)) == 74
+        assert set(collected) == set(REQUIRED_RELEASE_TESTS)
 
     def test_rejects_any_skipped_release_test(self) -> None:
         partial = REQUIRED_RELEASE_TESTS[:-1]

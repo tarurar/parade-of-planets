@@ -45,46 +45,52 @@ class TestErrorFamilies:
         assert not issubclass(TerminalProtectionError, ValueError)
 
     @pytest.mark.parametrize(
-        ("module", "name", "trigger"),
+        ("module", "name", "expected", "trigger"),
         [
             pytest.param(
                 "parade.model02",
                 "InvalidOrbitalModelError",
+                InvalidOrbitalModelError,
                 lambda: importlib.import_module("parade.model02").parse_orbital_model("01"),
                 id="invalid-model",
             ),
             pytest.param(
                 "parade.model02",
                 "InvalidEpochError",
+                InvalidEpochError,
                 lambda: importlib.import_module("parade.model02").validate_epoch(0),
                 id="invalid-epoch",
             ),
             pytest.param(
                 "parade.model02",
                 "InvalidCycleError",
+                InvalidCycleError,
                 lambda: importlib.import_module("parade.model02").validate_cycle(13),
                 id="invalid-cycle",
             ),
             pytest.param(
                 "parade.model02",
                 "InvalidPhaseError",
+                InvalidPhaseError,
                 lambda: importlib.import_module("parade.model02").validate_phase(31, 2026, 2),
                 id="invalid-phase",
             ),
             pytest.param(
                 "parade.constant",
                 "UnsupportedUnicodeError",
+                UnsupportedUnicodeError,
                 lambda: importlib.import_module("parade.constant").normalize_gravitational_constant("\u0378"),
                 id="unsupported-unicode",
             ),
         ],
     )
-    def test_observation_modules_raise_the_shared_errors(self, module, name, trigger):
-        expected = getattr(importlib.import_module(module), name)
+    def test_observation_modules_raise_the_shared_errors(self, module, name, expected, trigger):
+        assert getattr(importlib.import_module(module), name) is expected
 
         with pytest.raises(expected) as caught:
             trigger()
 
+        assert type(caught.value) is expected
         assert isinstance(caught.value, ParadeError)
 
 

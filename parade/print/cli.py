@@ -6,10 +6,13 @@ import argparse
 import sys
 from typing import NoReturn
 
-from parade.print.renderer import render_ephemeris_pdf, validate_epoch_range
+from parade.model02 import MAX_EPOCH, MIN_EPOCH
 
 _INVALID_ARGUMENTS = "Invalid printing arguments. Run 'parade-print --help' to see the options."
 _RENDER_FAILED = "Unable to write the ephemeris PDF."
+_PRINT_DEPENDENCY_MISSING = (
+    "Printing requires the optional print dependency. Install with: pip install 'parade-of-planets[print]'."
+)
 
 
 class _SafePrintParser(argparse.ArgumentParser):
@@ -57,11 +60,25 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _validate_range(start_year: int, num_years: int) -> None:
+    if num_years < 1:
+        raise ValueError("Epoch count must be at least 1.")
+    last_year = start_year + num_years - 1
+    if not (MIN_EPOCH <= start_year <= MAX_EPOCH and MIN_EPOCH <= last_year <= MAX_EPOCH):
+        raise ValueError(f"First and last epochs must be between {MIN_EPOCH:04d} and {MAX_EPOCH:04d}.")
+
+
 def _handle_print(args: argparse.Namespace) -> None:
     try:
-        validate_epoch_range(args.start, args.years)
+        _validate_range(args.start, args.years)
     except ValueError as error:
         print(error, file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        from parade.print.renderer import render_ephemeris_pdf
+    except ModuleNotFoundError:
+        print(_PRINT_DEPENDENCY_MISSING, file=sys.stderr)
         sys.exit(1)
 
     output = args.output or _default_filename(args.start, args.years)

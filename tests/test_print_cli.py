@@ -6,7 +6,7 @@ import sysconfig
 
 import pytest
 
-from parade.print import cli as print_cli
+from parade.print import renderer as print_renderer
 from parade.print.cli import _default_filename, main
 from tests.ephemeris_halves import BOTTOM, TOP, assert_heading, assert_planetary_arc, half_of
 from tests.pdf_layout import read_pages
@@ -15,6 +15,9 @@ _COUNT_ERROR = "Epoch count must be at least 1."
 _RANGE_ERROR = "First and last epochs must be between 0001 and 9999."
 _INVALID_ARGS_ERROR = "Invalid printing arguments. Run 'parade-print --help' to see the options."
 _RENDER_FAILED_ERROR = "Unable to write the ephemeris PDF."
+_PRINT_DEP_ERROR = (
+    "Printing requires the optional print dependency. Install with: pip install 'parade-of-planets[print]'."
+)
 _SENTINEL = "fictional-sentinel-42"
 
 _REJECTED_RANGES = [
@@ -130,7 +133,7 @@ class TestPrintCli:
         def failing_render(start: int, years: int, output: str) -> None:
             raise OSError(_SENTINEL)
 
-        monkeypatch.setattr(print_cli, "render_ephemeris_pdf", failing_render)
+        monkeypatch.setattr(print_renderer, "render_ephemeris_pdf", failing_render)
 
         with pytest.raises(SystemExit) as excinfo:
             main(["--start", "2026", "--years", "2", "--output", str(tmp_path / "out.pdf")])
@@ -141,6 +144,42 @@ class TestPrintCli:
         assert captured.err == f"{_RENDER_FAILED_ERROR}\n"
         assert _SENTINEL not in captured.out + captured.err
         assert "Traceback" not in captured.err
+
+    def test_help_works_without_reportlab_installed(self, tmp_path):
+        result = _run_without_reportlab(tmp_path, ["--help"])
+
+        assert result.returncode == 0
+        assert "parade-print" in result.stdout
+        assert result.stderr == ""
+
+    def test_missing_reportlab_reports_safe_install_diagnostic(self, tmp_path):
+        result = _run_without_reportlab(tmp_path, ["--start", "2026", "--years", "1"])
+
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert result.stderr == f"{_PRINT_DEP_ERROR}\n"
+        assert "Traceback" not in result.stderr
+
+
+def _run_without_reportlab(cwd, argv: list[str]) -> subprocess.CompletedProcess[str]:
+    script = (
+        "import sys\n"
+        "class _BlockReportlab:\n"
+        "    def find_spec(self, name, *args):\n"
+        "        if name.startswith('reportlab'):\n"
+        "            raise ModuleNotFoundError(name)\n"
+        "sys.meta_path.insert(0, _BlockReportlab())\n"
+        "from parade.print.cli import main\n"
+        f"main({argv!r})\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def _installed_command() -> list[str]:
