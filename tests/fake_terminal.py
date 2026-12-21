@@ -8,6 +8,7 @@ from collections.abc import Iterable, Mapping
 # Events among the keys: the protection stops working while the observatory waits for the next key.
 ALTERNATE_SCREEN_LOST = "ALTERNATE_SCREEN_LOST"
 HIDDEN_INPUT_LOST = "HIDDEN_INPUT_LOST"
+IDLE_POLL = "IDLE_POLL"
 
 
 def keystrokes(*lines: str) -> list[str]:
@@ -80,11 +81,14 @@ class FakeTerminalBackend:
     def confirm_hidden_input(self) -> bool:
         return self.input_hidden
 
-    def read_key(self) -> str:
+    def read_key(self, timeout: float | None = None) -> str | None:
         if not (self.on_alternate_screen and self.input_hidden):
             self.unprotected_reads += 1
         while self.keys and self.keys[0] in (ALTERNATE_SCREEN_LOST, HIDDEN_INPUT_LOST):
             self.lose(self.keys.popleft())
+        if self.keys and self.keys[0] == IDLE_POLL:
+            self.keys.popleft()
+            return None
         return self.keys.popleft() if self.keys else "EOF"
 
     def write(self, text: str) -> None:

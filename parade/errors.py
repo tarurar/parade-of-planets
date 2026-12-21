@@ -118,3 +118,10 @@ class ProtectionLostError(TerminalProtectionError):
     def __init__(self, protection: TerminalProtection) -> None:
         super().__init__(_LOST_PROTECTION_MESSAGES[protection])
         self.protection = protection
+
+
+class InvalidTerminalInputError(ParadeError):
+    """Terminal input could not be decoded as valid UTF-8."""
+
+    def __init__(self) -> None:
+        super().__init__("Terminal input is not valid UTF-8. Check your terminal encoding and try again.")

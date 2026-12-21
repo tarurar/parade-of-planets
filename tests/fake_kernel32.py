@@ -17,6 +17,7 @@ on the same console showing a different buffer or turning echo back on.
 
 from __future__ import annotations
 
+import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -29,6 +30,9 @@ ENABLE_LINE_INPUT = 0x0002
 DEFAULT_INPUT_MODE = 0x01F7  # processed, line and echo input, mouse, insert, quick edit, extended flags, auto position
 KEY_EVENT = 0x0001
 FOCUS_EVENT = 0x0010
+WAIT_OBJECT_0 = 0x00000000
+WAIT_TIMEOUT = 0x00000102
+WAIT_FAILED = 0xFFFFFFFF
 _REDIRECTED_OUTPUT = 7
 _REDIRECTED_INPUT = 8
 _ORIGINAL = 11
@@ -43,15 +47,17 @@ class ConsoleEvent:
     key_down: bool = True
     virtual_key: int = 0
     char_code: int = 0
+    repeat_count: int = 1
 
 
-def key_event(char: str = "", *, virtual_key: int = 0, key_down: bool = True) -> ConsoleEvent:
+def key_event(char: str = "", *, virtual_key: int = 0, key_down: bool = True, repeat_count: int = 1) -> ConsoleEvent:
     """Build a console ``KEY_EVENT`` record for a character code unit or virtual key."""
     return ConsoleEvent(
         event_type=KEY_EVENT,
         key_down=key_down,
         virtual_key=virtual_key,
         char_code=ord(char) if char else 0,
+        repeat_count=repeat_count,
     )
 
 
@@ -90,13 +96,23 @@ class FakeKernel32:
     while_waiting: dict[int, Callable[[], None]] = field(default_factory=dict)
     writes_console: bool = True
     write_limit: int = 2**31
+    flushes_input: bool = True
+    closes_handles: bool = True
+    restores_input_mode: bool = True
+    restores_active_buffer: bool = True
+    wait_on_empty: bool = False
     window: tuple[int, int] = (80, 25)
     buffers: dict[int, ScreenBuffer] = field(default_factory=dict)
     aliases: dict[int, int] = field(default_factory=dict)
     closed: list[int] = field(default_factory=list)
+    close_attempts: list[int] = field(default_factory=list)
+    flush_attempts: int = 0
+    set_mode_calls: list[int] = field(default_factory=list)
+    set_active_calls: list[int] = field(default_factory=list)
     active: int = _ORIGINAL
     _next_handle: int = 100
     _units_read: int = 0
+    _idle_callback_ran: bool = False
 
     def __post_init__(self) -> None:
         self.buffers[_ORIGINAL] = ScreenBuffer(cursor=self.original_cursor, window=self.window)
@@ -166,17 +182,37 @@ class FakeKernel32:
         return 1
 
     def SetConsoleMode(self, handle: int, mode: int) -> int:
+        self.set_mode_calls.append(mode)
         if handle != _CONSOLE_INPUT or not self.sets_input_mode:
+            return 0
+        if mode & ENABLE_ECHO_INPUT and not self.restores_input_mode:
             return 0
         kept_echo = 0 if self.disables_echo else self.input_mode & ENABLE_ECHO_INPUT
         self.input_mode = mode | kept_echo
         return 1
 
     def FlushConsoleInputBuffer(self, handle: int) -> int:
-        if handle != _CONSOLE_INPUT:
+        self.flush_attempts += 1
+        if handle != _CONSOLE_INPUT or not self.flushes_input:
             return 0
         self._events.clear()
         return 1
+
+    def WaitForSingleObject(self, handle: int, milliseconds: int) -> int:
+        if handle != _CONSOLE_INPUT:
+            return WAIT_FAILED
+        if self._events:
+            return WAIT_OBJECT_0
+        if (event := self.while_waiting.pop(self._units_read, None)) is not None:
+            self._idle_callback_ran = True
+            event()
+            return WAIT_OBJECT_0 if self._events else WAIT_TIMEOUT
+        if self.wait_on_empty or self._idle_callback_ran:
+            if milliseconds > 0:
+                time.sleep(min(milliseconds / 1000.0, 0.02))
+            return WAIT_OBJECT_0 if self._events else WAIT_TIMEOUT
+        # Finite scripted consoles without wait_on_empty or an idle callback report EOF via ReadConsoleInputW.
+        return WAIT_OBJECT_0
 
     def ReadConsoleInputW(self, handle: int, buffer, length: int, events_read) -> int:
         if handle != _CONSOLE_INPUT:
@@ -189,7 +225,7 @@ class FakeKernel32:
         record = buffer.contents
         record.EventType = next_event.event_type
         record.Event.KeyEvent.bKeyDown = int(next_event.key_down)
-        record.Event.KeyEvent.wRepeatCount = 1
+        record.Event.KeyEvent.wRepeatCount = next_event.repeat_count
         record.Event.KeyEvent.wVirtualKeyCode = next_event.virtual_key
         record.Event.KeyEvent.wVirtualScanCode = 0
         record.Event.KeyEvent.uChar.UnicodeChar = next_event.char_code
@@ -204,7 +240,9 @@ class FakeKernel32:
         if buffer is None or not self.writes_console:
             return 0
         units = min(count, self.write_limit)
-        buffer.written += text.encode("utf-16-le", "surrogatepass")[: 2 * units]
+        chunk = text.encode("utf-16-le", "surrogatepass")[: 2 * units]
+        buffer.written += chunk
+        _advance_cursor(buffer, chunk.decode("utf-16-le", "replace"))
         written.contents.value = units
         return 1
 
@@ -236,7 +274,10 @@ class FakeKernel32:
         return handle
 
     def SetConsoleActiveScreenBuffer(self, handle: int) -> int:
+        self.set_active_calls.append(handle)
         if handle == _ORIGINAL:
+            if not self.restores_active_buffer:
+                return 0
             self.active = _ORIGINAL
             return 1
         if not self.activates_buffers or handle not in self.buffers:
@@ -260,6 +301,9 @@ class FakeKernel32:
         return handle
 
     def CloseHandle(self, handle: int) -> int:
+        self.close_attempts.append(handle)
+        if not self.closes_handles:
+            return 0
         self.closed.append(handle)
         return 1
 
@@ -271,3 +315,20 @@ class FakeKernel32:
     def _new_handle(self) -> int:
         self._next_handle += 1
         return self._next_handle
+
+
+def _advance_cursor(buffer: ScreenBuffer, text: str) -> None:
+    width = max(1, buffer.size[0])
+    col, row = buffer.cursor
+    for char in text:
+        if char == "\n":
+            col, row = 0, row + 1
+        elif char == "\r":
+            col = 0
+        elif char == "\b":
+            col = max(0, col - 1)
+        else:
+            col += 1
+            if col >= width:
+                col, row = 0, row + 1
+    buffer.cursor = (col, row)

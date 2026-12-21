@@ -46,6 +46,16 @@ _SWITCHES = {"supported": True, "ignored": False, "unrecognized": False, "silent
 _REPORT = b"\x1b[?1049;%d$y"
 _READ_SIZE = 4096
 _QUIET = 0.1
+_POLL_INTERVAL = 0.05
+
+
+def assert_protected_requests(requests: Sequence[str], *, min_rechecks: int = 0) -> None:
+    """Assert an alternate-screen sequence opened with enter+query, rechecked with queries only, and left."""
+    assert len(requests) >= 3 + min_rechecks
+    assert requests[0] == ENTER
+    assert requests[1] == QUERY
+    assert requests[-1] == LEAVE
+    assert all(request == QUERY for request in requests[2:-1])
 
 
 class VirtualTerminal:
@@ -232,22 +242,26 @@ class TerminalSession:
         address_space: int | None = None,
     ) -> None:
         self.terminal = terminal
-        self._controller, device = _open_pty(columns, rows)
-        self._device_name = os.ttyname(device)
+        self._controller, self._device = _open_pty(columns, rows)
+        self._closed = False
         output = None if stdout is None else stdout.open("wb")
         try:
             self._process = subprocess.Popen(
                 list(argv),
-                stdin=_input_source(stdin, device),
-                stdout=device if output is None else output,
-                stderr=device,
+                stdin=_input_source(stdin, self._device),
+                stdout=self._device if output is None else output,
+                stderr=self._device,
                 cwd=cwd,
                 env=None if env is None else dict(env),
                 start_new_session=True,
                 preexec_fn=_start_session(address_space),
             )
+        except BaseException:
+            os.close(self._device)
+            os.close(self._controller)
+            self._closed = True
+            raise
         finally:
-            os.close(device)
             if output is not None:
                 output.close()
         if self._process.stdin is not None and isinstance(stdin, bytes):
@@ -271,45 +285,51 @@ class TerminalSession:
 
     def input_settings(self) -> list[Any]:
         """The pseudo-terminal's current input settings, as the command would read them."""
-        device = os.open(self._device_name, os.O_RDWR | os.O_NOCTTY)
-        try:
-            return termios.tcgetattr(device)
-        finally:
-            os.close(device)
+        return termios.tcgetattr(self._device)
 
     def change_input_settings(self, settings: list[Any]) -> None:
         """Replace the pseudo-terminal's input settings from outside the command, as ``stty`` would."""
-        device = os.open(self._device_name, os.O_RDWR | os.O_NOCTTY)
-        try:
-            termios.tcsetattr(device, termios.TCSANOW, settings)
-        finally:
-            os.close(device)
+        termios.tcsetattr(self._device, termios.TCSANOW, settings)
 
     def wait_for(self, condition: Callable[[VirtualTerminal], bool], timeout: float = 10.0) -> None:
         """Keep displaying output until ``condition`` holds for the terminal."""
         deadline = time.monotonic() + timeout
         while not condition(self.terminal):
+            if self._process.poll() is not None:
+                self._drain_output()
+                if condition(self.terminal):
+                    return
+                raise AssertionError("The terminal never reached the expected state.")
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not self._open:
                 raise AssertionError("The terminal never reached the expected state.")
-            self._open = _relay(self._controller, self.terminal, remaining)
+            self._open = _relay(self._controller, self.terminal, min(remaining, _POLL_INTERVAL))
 
     def wait(self, timeout: float = 30.0) -> int:
         """Display output until the command exits and return its exit status."""
         deadline = time.monotonic() + timeout
-        while self._open:
+        while self._process.poll() is None and self._open:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise AssertionError("The command did not finish in time.")
-            self._open = _relay(self._controller, self.terminal, remaining)
+            self._open = _relay(self._controller, self.terminal, min(remaining, _POLL_INTERVAL))
+        self._drain_output()
         return self._process.wait(max(deadline - time.monotonic(), 0))
 
     def close(self) -> None:
         """Stop the command if it is still running and release the pseudo-terminal."""
+        if self._closed:
+            return
+        self._closed = True
         if self._process.poll() is None:
             self._process.kill()
             self._process.wait()
+        os.close(self._device)
         os.close(self._controller)
+
+    def _drain_output(self) -> None:
+        while self._open and select.select([self._controller], [], [], 0)[0]:
+            self._open = _relay(self._controller, self.terminal, 0)
 
 
 def run_in_terminal(argv: Sequence[str], terminal: VirtualTerminal, **options: Any) -> int:

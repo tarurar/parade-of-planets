@@ -28,7 +28,9 @@ from parade.terminal import ProtectedTerminal, TerminalBackend, system_terminal
 _LAUNCH_FAILED = 2
 _OBSERVATION_FAILED = 1
 _OBSERVATION_CANCELLED = 130
-_OBSERVATION_TERMINATED = 128 + signal.SIGTERM
+_TERMINATION_SIGNALS: tuple[int, ...] = tuple(
+    sig for name in ("SIGTERM", "SIGHUP") if (sig := getattr(signal, name, None)) is not None
+)
 
 _NO_COMMAND = "Choose an observation command. Run 'parade --help' to see them."
 _UNKNOWN_COMMAND = "Unknown command or option. Run 'parade --help' to see the observation commands."
@@ -50,6 +52,10 @@ _PRIVACY = (
 
 class _TerminationRequested(BaseException):
     """The system asked the observatory to stop. Like Ctrl-C, no handler for ordinary failures catches it."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
 
 
 @dataclass(frozen=True)
@@ -99,8 +105,8 @@ def main(argv: Sequence[str] | None = None, *, terminal: Callable[[], TerminalBa
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
         return _launch(arguments, terminal)
-    except _TerminationRequested:
-        return _report(_CANCELLED, _OBSERVATION_TERMINATED)
+    except _TerminationRequested as error:
+        return _report(_CANCELLED, 128 + error.signum)
     except ParadeError as error:
         return _report(str(error) or _UNEXPECTED_FAILURE, _OBSERVATION_FAILED)
     except (KeyboardInterrupt, EOFError):
@@ -133,16 +139,18 @@ def _stop_on_termination_request() -> Iterator[None]:
 
     The handler in place before stays out of the session and returns afterwards.
     """
-    previous = signal.signal(signal.SIGTERM, _request_termination)
+    previous = {sig: signal.signal(sig, _request_termination) for sig in _TERMINATION_SIGNALS}
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+        for sig, handler in previous.items():
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
 
 
 def _request_termination(signum: int, frame: FrameType | None) -> None:
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # A repeated request must not interrupt the restoration.
-    raise _TerminationRequested
+    for sig in _TERMINATION_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)  # A repeated request must not interrupt the restoration.
+    raise _TerminationRequested(signum)
 
 
 def _overview() -> str:
