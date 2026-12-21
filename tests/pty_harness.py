@@ -68,6 +68,7 @@ class VirtualTerminal:
         self.erasures: list[bool] = []
         self._report = report
         self._screens = {False: normal_screen, True: ""}
+        self._viewport = ""
         self._pending = b""
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
@@ -80,6 +81,11 @@ class VirtualTerminal:
     def alternate_screen(self) -> str:
         """Everything written since the alternate screen was last entered, erased or not."""
         return self._screens[True].replace("\r\n", "\n")
+
+    @property
+    def visible_alternate_screen(self) -> str:
+        """What is currently shown on the alternate screen since it was last entered or erased."""
+        return self._viewport.replace("\r\n", "\n")
 
     def lose_alternate_screen(self) -> None:
         """Show the normal screen again on the terminal's own initiative, as after a reset."""
@@ -106,11 +112,16 @@ class VirtualTerminal:
         return replies
 
     def _show(self, text: bytes) -> None:
-        self._screens[self.on_alternate_screen] += self._decoder.decode(text)
+        decoded = self._decoder.decode(text)
+        self._screens[self.on_alternate_screen] += decoded
+        if self.on_alternate_screen:
+            self._viewport += decoded
 
     def _control(self, parameters: bytes | None, intermediates: bytes | None, final: bytes | None) -> bytes:
         if (parameters, intermediates, final) == (b"2", b"", b"J"):
             self.erasures.append(self.on_alternate_screen)
+            if self.on_alternate_screen:
+                self._viewport = ""
         if parameters != b"?1049":
             return b""
         match intermediates, final:
@@ -127,6 +138,7 @@ class VirtualTerminal:
         if _SWITCHES[self.alt_screen_mode]:
             self.on_alternate_screen = True
             self._screens[True] = ""
+            self._viewport = ""
 
     def _leave(self) -> None:
         self.alternate_screen_requests.append(LEAVE)

@@ -241,13 +241,7 @@ def prompt_phases(terminal: ProtectedTerminal, epoch: int, model: str) -> list[i
 
 def show_observation_results(terminal: ProtectedTerminal, rows: Sequence[str]) -> None:
     """Show the results on a cleared alternate screen until the observer presses Enter."""
-    terminal.clear_screen()
-    terminal.write_line("Observation results")
-    terminal.write_line()
-    for row in rows:
-        terminal.write_line(row)
-    terminal.write_line()
-    terminal.wait_for_enter("Press Enter to exit")
+    terminal.show_scrollable_results("Observation results", rows, "Press Enter to exit")
 
 
 def _ask[T](terminal: ProtectedTerminal, prompt: str, parse: Callable[[str], T], *, hidden: bool = False) -> T:

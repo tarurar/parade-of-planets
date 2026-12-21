@@ -36,15 +36,18 @@ class FakeTerminalBackend:
         hides_input: bool = True,
         failures: Mapping[str, BaseException] | None = None,
         keys: Iterable[str] = (),
+        size: tuple[int, int] = (80, 24),
     ) -> None:
         self.confirms = confirms
         self.hides_input = hides_input
         self.failures = dict(failures or {})
+        self.size = size
         self.requests: list[str] = []
         self.on_alternate_screen = False
         self.input_hidden = False
         self.keys = deque(keys)
         self.screen = ""
+        self.visible_screen = ""
         self.normal_screen = ""
         self.erasures = 0
         self.unprotected_reads = 0
@@ -87,14 +90,16 @@ class FakeTerminalBackend:
     def write(self, text: str) -> None:
         if self.on_alternate_screen:
             self.screen += text
+            self.visible_screen += text
         else:
             self.normal_screen += text
 
     def clear_screen(self) -> None:
         self.erasures += 1
+        self.visible_screen = ""
 
     def terminal_size(self) -> tuple[int, int]:
-        return 80, 24
+        return self.size
 
     def lose(self, protection: str) -> None:
         """Stop ``ALTERNATE_SCREEN_LOST`` or ``HIDDEN_INPUT_LOST`` from working, as another program might."""
