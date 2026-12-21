@@ -11,6 +11,7 @@ epoch key exactly once.
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,9 +26,13 @@ from parade.observatory import read_constellation_chart
 from parade.session import run_read
 from parade.terminal import ProtectedTerminal
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
-from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
 from tests.test_cli import ENTRY_POINTS
 from tests.test_observatory import ANOTHER_CONSTANT, CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
+
+if sys.platform != "win32":
+    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
 SHELL = "observer@fictional-observatory:~$ "
 RESULTS_FOOTER = "\nPress Enter to exit"
@@ -324,6 +329,7 @@ def _type_entries(session: TerminalSession, entries: list[tuple[str, str]]) -> i
     return shown
 
 
+@posix_only
 class TestAtTheTerminal:
     @pytest.mark.parametrize(
         ("model", "epoch", "next_epoch", "phases"),

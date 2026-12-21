@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,9 +35,13 @@ from parade.observatory import interpret_phase, observe_phase
 from parade.session import run_observe
 from parade.terminal import ProtectedTerminal
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
-from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
 from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026, CAFE_UNDER_STARS_DECOMPOSED
+
+if sys.platform != "win32":
+    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
 SHELL = "observer@fictional-observatory:~$ "
 RESULTS_FOOTER = "\nPress Enter to exit"
@@ -464,6 +469,7 @@ def _cancel_at_the_terminal(
     return TerminalObservation(status, terminal)
 
 
+@posix_only
 class TestAtTheTerminal:
     @pytest.mark.parametrize(
         ("model", "constant", "body", "phase"),

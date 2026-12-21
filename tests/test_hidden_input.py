@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable
 
 import pytest
@@ -10,18 +11,6 @@ import pytest
 from parade.cli import main
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal, TerminalBackend, WindowsTerminalBackend
 from tests.fake_kernel32 import DEFAULT_INPUT_MODE, ENABLE_ECHO_INPUT, FakeKernel32
-from tests.faulty_termios import FaultyTermios
-from tests.pty_harness import (
-    ENTER,
-    LEAVE,
-    QUERY,
-    TerminalDevice,
-    TerminalSession,
-    VirtualTerminal,
-    run_in_terminal,
-    termios,
-)
-from tests.test_alternate_screen import _installed_parade_print, _parade
 from tests.test_cli import (
     ALTERNATE_SCREEN_REQUIRED,
     COMMANDS,
@@ -31,6 +20,22 @@ from tests.test_cli import (
     OBSERVATION_CANCELLED,
     OPENING,
 )
+
+if sys.platform != "win32":
+    from tests.faulty_termios import FaultyTermios
+    from tests.pty_harness import (
+        ENTER,
+        LEAVE,
+        QUERY,
+        TerminalDevice,
+        TerminalSession,
+        VirtualTerminal,
+        run_in_terminal,
+        termios,
+    )
+    from tests.test_alternate_screen import _installed_parade_print, _parade
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
 SHELL = "observer@fictional-observatory:~$ "
 ENTRY = "fictional-sentinel-phrase-42"
@@ -68,6 +73,7 @@ def _observer_types_once_confirmed(terminal: VirtualTerminal, device: TerminalDe
     return confirmed
 
 
+@posix_only
 class TestPosixTerminal:
     @pytest.mark.parametrize("fault", FAULTS)
     @pytest.mark.parametrize("command", COMMANDS)
@@ -208,6 +214,7 @@ class TestWindowsConsole:
         assert echo == 0
 
 
+@posix_only
 class TestEntryPoint:
     @pytest.mark.parametrize("command", COMMANDS)
     def test_session_turns_echo_and_line_buffering_back_on_before_exiting(self, tmp_path, command):
@@ -239,6 +246,7 @@ class TestEntryPoint:
         assert ENTRY not in terminal.normal_screen
 
 
+@posix_only
 class TestExemptions:
     @pytest.mark.parametrize("arguments", HELP_INVOCATIONS)
     def test_help_needs_no_hidden_input(self, tmp_path, arguments):

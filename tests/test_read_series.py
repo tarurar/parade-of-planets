@@ -11,6 +11,7 @@ public ``run_read`` seam.
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -22,9 +23,13 @@ from parade.observatory import read_constellation_chart
 from parade.session import run_read
 from parade.terminal import ProtectedTerminal
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
-from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
 from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
+
+if sys.platform != "win32":
+    from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalSession, VirtualTerminal
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 
 SHELL = "observer@fictional-observatory:~$ "
 RESULTS_FOOTER = "\nPress Enter to exit"
@@ -127,6 +132,7 @@ class TestReferenceSeries:
         assert EPOCH_REMINDER not in screen
         assert CAFE_UNDER_STARS not in screen
 
+    @posix_only
     def test_reference_series_at_the_terminal(self, tmp_path: Path, parade: list[str]) -> None:
         workspace = tmp_path / "observer"
         workspace.mkdir()
