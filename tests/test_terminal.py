@@ -403,6 +403,23 @@ class TestLostProtection:
 
         assert str(raised.value) == HIDDEN_INPUT_LOST_MESSAGE
 
+    def test_hidden_input_lost_during_alternate_screen_check_stops_before_prompt(self):
+        class _EchoReturnsDuringCheck(FakeTerminalBackend):
+            def confirm_alternate_screen(self) -> bool:
+                confirmed = super().confirm_alternate_screen()
+                self.lose(HIDDEN_INPUT_LOST)
+                return confirmed
+
+        backend = _EchoReturnsDuringCheck(keys=keystrokes("secret"))
+
+        with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(backend) as terminal:
+            terminal.read_hidden_line("Gravitational constant: ")
+
+        assert str(raised.value) == HIDDEN_INPUT_LOST_MESSAGE
+        assert backend.screen == ""
+        assert backend.normal_screen == ""
+        assert list(backend.keys) == keystrokes("secret")
+
     @pytest.mark.parametrize(("loss", "message"), LOSSES)
     def test_session_accepts_nothing_after_the_loss(self, loss, message):
         backend = FakeTerminalBackend(keys=[loss, "ENTER", *keystrokes("c")])

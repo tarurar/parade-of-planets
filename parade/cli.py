@@ -20,7 +20,7 @@ import textwrap
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from types import FrameType, TracebackType
-from typing import Any, Self
+from typing import Any, NoReturn, Self
 
 from parade.errors import ParadeError
 from parade.session import run_chart, run_interpret, run_observe, run_read
@@ -32,6 +32,7 @@ _OBSERVATION_CANCELLED = 130
 _TERMINATION_SIGNALS: tuple[int, ...] = tuple(
     sig for name in ("SIGTERM", "SIGHUP", "SIGQUIT") if (sig := getattr(signal, name, None)) is not None
 )
+_GUARDED_SIGNALS: tuple[int, ...] = (*_TERMINATION_SIGNALS, signal.SIGINT)
 
 _NO_COMMAND = "Choose an observation command. Run 'parade --help' to see them."
 _UNKNOWN_COMMAND = "Unknown command or option. Run 'parade --help' to see the observation commands."
@@ -138,7 +139,7 @@ def _launch(arguments: list[str], terminal: Callable[[], TerminalBackend]) -> in
 
 
 class _TerminationGuard:
-    """Turn a termination request into an exception, deferring it while the terminal is restored.
+    """Turn a termination request or Ctrl-C into an exception, deferring it while the terminal is restored.
 
     The handler in place before stays out of the session and returns afterwards.
     """
@@ -149,7 +150,7 @@ class _TerminationGuard:
         self._pending_signum: int | None = None
 
     def __enter__(self) -> Self:
-        self._previous = {sig: signal.signal(sig, self._handle) for sig in _TERMINATION_SIGNALS}
+        self._previous = {sig: signal.signal(sig, self._handle) for sig in _GUARDED_SIGNALS}
         return self
 
     def __exit__(
@@ -170,15 +171,21 @@ class _TerminationGuard:
             self._deferred = False
             pending, self._pending_signum = self._pending_signum, None
         if pending is not None:
-            raise _TerminationRequested(pending)
+            _raise_signal(pending)
 
     def _handle(self, signum: int, frame: FrameType | None) -> None:
-        for sig in _TERMINATION_SIGNALS:
+        for sig in _GUARDED_SIGNALS:
             signal.signal(sig, signal.SIG_IGN)  # A repeated request must not interrupt the restoration.
         if self._deferred:
             self._pending_signum = signum
             return
-        raise _TerminationRequested(signum)
+        _raise_signal(signum)
+
+
+def _raise_signal(signum: int) -> NoReturn:
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise _TerminationRequested(signum)
 
 
 def _overview() -> str:
