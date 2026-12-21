@@ -280,19 +280,22 @@ class ProtectedTerminal:
         viewport = _ResultsViewport(title, footer, *self.terminal_size())
         state = _ResultsState.build(rows, viewport)
         self._render_results(rows, viewport, state)
-        while (key := self._read_key()) != ENTER:
+        while (key := self._read_results_event((viewport.cols, viewport.rows))) != ENTER:
             next_size = self.terminal_size()
             resized = next_size != (viewport.cols, viewport.rows)
             if resized:
                 viewport = _ResultsViewport(title, footer, *next_size)
                 state = _ResultsState.build(rows, viewport, offset=state.offset)
-            next_state = state.handle_key(key, viewport)
+            next_state = state if key is None else state.handle_key(key, viewport)
             if resized or next_state.offset != state.offset:
                 state = next_state
                 self._render_results(rows, viewport, state)
 
     def _render_results(self, rows: Sequence[str], viewport: _ResultsViewport, state: _ResultsState) -> None:
         self.clear_screen()
+        if state.too_small:
+            self.write(_resize_message(viewport))
+            return
         if state.single_screen:
             body = "".join(f"{row}\n" for row in rows)
             self.write(f"{viewport.title}\n\n{body}\n{viewport.footer}")
@@ -321,11 +324,13 @@ class ProtectedTerminal:
             raise ProtectionLostError("alternate_screen")
 
     def _lost_protection(self) -> TerminalProtection | None:
-        """Hidden input is confirmed first: a terminal answers the alternate screen query as if typing."""
+        """Hidden input is confirmed before and after the query, so it neither echoes nor stays lost afterward."""
         if not self._backend.confirm_hidden_input():
             return "hidden_input"
         if not self._backend.confirm_alternate_screen():
             return "alternate_screen"
+        if not self._backend.confirm_hidden_input():
+            return "hidden_input"
         return None
 
     def _read_line(self, *, echo: bool) -> str:
@@ -342,20 +347,36 @@ class ProtectedTerminal:
     def _read_key(self) -> str:
         idle_polls = 0
         while True:
-            self._require_active()
-            key = self._backend.read_key(timeout=self._poll_interval)
+            key, idle_polls = self._poll_key(idle_polls)
             if key is not None:
-                if key == CTRL_C:
-                    raise KeyboardInterrupt
-                if key == EOF:
-                    raise EOFError
-                self.verify_protections()  # either protection may have gone while waiting for the key
                 return key
-            idle_polls += 1
-            # Hidden input always runs first so a DECRQM query never echoes when echo was re-enabled.
-            self._verify_hidden_input()
-            if idle_polls % self._screen_check_every == 0:
-                self._verify_alternate_screen()
+
+    def _read_results_event(self, current_size: tuple[int, int]) -> str | None:
+        """Return the next key, or ``None`` if the terminal size changes while idle."""
+        idle_polls = 0
+        while True:
+            key, idle_polls = self._poll_key(idle_polls)
+            if key is not None:
+                return key
+            if self.terminal_size() != current_size:
+                return None
+
+    def _poll_key(self, idle_polls: int) -> tuple[str | None, int]:
+        self._require_active()
+        key = self._backend.read_key(timeout=self._poll_interval)
+        if key is not None:
+            if key == CTRL_C:
+                raise KeyboardInterrupt
+            if key == EOF:
+                raise EOFError
+            self.verify_protections()  # either protection may have gone while waiting for the key
+            return key, 0
+        idle_polls += 1
+        # Hidden input always runs first so a DECRQM query never echoes when echo was re-enabled.
+        self._verify_hidden_input()
+        if idle_polls % self._screen_check_every == 0:
+            self._verify_alternate_screen()
+        return None, idle_polls
 
     def _require_active(self) -> None:
         if not self._active:
@@ -405,6 +426,7 @@ _CHROME_OPTIONS = (
 @dataclass(frozen=True)
 class _ResultsState:
     single_screen: bool
+    too_small: bool
     heights: tuple[int, ...]
     offset: int
     page_rows: int
@@ -414,26 +436,47 @@ class _ResultsState:
     @classmethod
     def build(cls, rows: Sequence[str], viewport: _ResultsViewport, *, offset: int = 0) -> Self:
         if _single_screen_lines(viewport, rows) <= viewport.rows:
-            return cls(True, (), 0, len(rows), 0, _CHROME_OPTIONS[0])
+            return cls(True, False, (), 0, len(rows), 0, _CHROME_OPTIONS[0])
         heights = tuple(_wrapped_lines(row, viewport.cols) for row in rows)
         max_offset = _max_scroll_offset(heights, viewport)
         clamped = min(max(0, offset), max_offset)
+        if _needs_resize(heights, clamped, viewport):
+            return cls(False, True, heights, clamped, 0, max_offset, _CHROME_OPTIONS[-1])
         page_rows, chrome = _visible_page(heights, clamped, viewport)
-        return cls(False, heights, clamped, page_rows, max_offset, chrome)
+        return cls(False, False, heights, clamped, page_rows, max_offset, chrome)
 
     def handle_key(self, key: str, viewport: _ResultsViewport) -> Self:
-        if self.single_screen:
+        if self.single_screen or self.too_small:
             return self
         next_offset = _scroll_offset(key, self.offset, self.page_rows, self.max_offset, self.heights, viewport)
         if next_offset == self.offset:
             return self
+        if _needs_resize(self.heights, next_offset, viewport):
+            return type(self)(False, True, self.heights, next_offset, 0, self.max_offset, _CHROME_OPTIONS[-1])
         page_rows, chrome = _visible_page(self.heights, next_offset, viewport)
-        return type(self)(False, self.heights, next_offset, page_rows, self.max_offset, chrome)
+        return type(self)(False, False, self.heights, next_offset, page_rows, self.max_offset, chrome)
+
+
+def _needs_resize(heights: Sequence[int], offset: int, viewport: _ResultsViewport) -> bool:
+    if offset >= len(heights):
+        return False
+    return heights[offset] + _wrapped_lines(viewport.footer, viewport.cols) > viewport.rows
+
+
+def _resize_message(viewport: _ResultsViewport) -> str:
+    for message in (
+        f"Resize terminal to view results.\n{viewport.footer}",
+        f"Resize terminal.\n{viewport.footer}",
+        "Resize terminal.",
+    ):
+        if _wrapped_lines(message, viewport.cols) <= viewport.rows:
+            return message
+    return "Resize"[: max(1, viewport.cols)]
 
 
 def _wrapped_lines(text: str, screen_cols: int) -> int:
     width = max(1, screen_cols)
-    return sum(max(1, (len(line) + width - 1) // width) for line in text.split("\n"))
+    return sum((len(line) // width) + 1 for line in text.split("\n"))
 
 
 def _status_text(start: int, end: int, total: int, kind: Literal["full", "compact", "none"]) -> str:
@@ -591,12 +634,14 @@ class PosixTerminalBackend:
         self._output_fd = output_fd
         self._reply_timeout = reply_timeout
         self._switched = False
+        self._startup_input: list[Any] | None = None
         self._original_input: list[Any] | None = None
         self._unread: bytes | None = None
         self._typed_ahead = b""
         self._utf8_pending = b""
         self._escape_pending = b""
         self._escape_started: float | None = None
+        self._escape_overflow = False
 
     def enter_alternate_screen(self) -> bool:
         if not (os.isatty(self._input_fd) and os.isatty(self._output_fd)):
@@ -644,9 +689,22 @@ class PosixTerminalBackend:
         self._utf8_pending = b""
         self._escape_pending = b""
         self._escape_started = None
-        if self._original_input is None:
-            return
-        original, self._original_input = self._original_input, None
+        self._escape_overflow = False
+        first_error: BaseException | None = None
+        if self._original_input is not None:
+            original, self._original_input = self._original_input, None
+            first_error = self._flush_and_restore(original)
+        if self._startup_input is not None:
+            startup, self._startup_input = self._startup_input, None
+            try:
+                termios.tcsetattr(self._input_fd, termios.TCSANOW, startup)
+            except termios.error as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+
+    def _flush_and_restore(self, original: list[Any]) -> BaseException | None:
         first_error: BaseException | None = None
         try:
             termios.tcflush(self._input_fd, termios.TCIFLUSH)
@@ -657,8 +715,7 @@ class PosixTerminalBackend:
         except termios.error as error:
             if first_error is None:
                 first_error = error
-        if first_error is not None:
-            raise first_error
+        return first_error
 
     def read_key(self, timeout: float | None = None) -> str | None:
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -695,37 +752,62 @@ class PosixTerminalBackend:
         return size.columns, size.lines
 
     def _continue_escape(self, deadline: float | None) -> str | None:
-        """Buffer an incomplete CSI or SS3 sequence across polls without exceeding either deadline."""
-        assert self._escape_started is not None
-        escape_deadline = self._escape_started + _KEY_TIMEOUT
-        wait_deadline = escape_deadline if deadline is None else min(deadline, escape_deadline)
+        """Buffer an incomplete CSI or SS3 sequence across polls without losing bytes."""
+        if len(self._escape_pending) == 1:
+            assert self._escape_started is not None
+            escape_deadline = self._escape_started + _KEY_TIMEOUT
+            introducer = self._wait_escape_byte(deadline, escape_deadline)
+            if introducer is None:
+                return self._finish_escape() if time.monotonic() >= escape_deadline else None
+            if introducer not in (b"[", b"O"):
+                self._keep(introducer)
+                return self._finish_escape()
+            self._escape_pending += introducer
+        return self._read_escape_body(deadline)
+
+    def _wait_escape_byte(self, deadline: float | None, escape_deadline: float) -> bytes | None:
+        while time.monotonic() < escape_deadline:
+            wait_deadline = escape_deadline if deadline is None else min(deadline, escape_deadline)
+            byte = self._read_byte(_remaining(wait_deadline))
+            if byte is not None:
+                return byte
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+        return None
+
+    def _read_escape_body(self, deadline: float | None) -> str | None:
+        """Consume a confirmed CSI or SS3 body until its final byte or a non-sequence byte.
+
+        When the caller provides a ``deadline``, wait strictly up to that deadline so idle
+        protection checks keep running and delayed sequences never leak their final byte.
+        When ``deadline`` is ``None``, wait up to ``_KEY_TIMEOUT`` per byte so a truncated
+        sequence cannot block ``read_key()`` forever.
+        """
         while True:
+            wait_deadline = time.monotonic() + _KEY_TIMEOUT if deadline is None else deadline
             byte = self._read_byte(_remaining(wait_deadline))
             if byte is None:
-                if time.monotonic() >= escape_deadline:
-                    return self._finish_escape()
-                if deadline is not None and time.monotonic() >= deadline:
-                    return None
-                continue
-            if len(self._escape_pending) == 1:
-                if byte not in (b"[", b"O"):
-                    self._keep(byte)
-                    return self._finish_escape()
-                self._escape_pending += byte
-                continue
+                return self._finish_escape() if deadline is None else None
             if not byte or not 0x20 <= byte[0] <= 0x7E:
                 self._keep(byte)
                 return self._finish_escape()
+            if (final := self._record_escape_byte(byte)) is not None:
+                return final
+
+    def _record_escape_byte(self, byte: bytes) -> str | None:
+        if self._escape_overflow or len(self._escape_pending) >= _MAX_ESCAPE_LENGTH:
+            self._escape_overflow = True
+        else:
             self._escape_pending += byte
-            if byte[0] >= 0x40 or len(self._escape_pending) >= _MAX_ESCAPE_LENGTH:
-                return self._finish_escape()
+        return self._finish_escape() if byte[0] >= 0x40 else None
 
     def _finish_escape(self) -> str:
         sequence, self._escape_pending = self._escape_pending[1:], b""
+        overflow, self._escape_overflow = self._escape_overflow, False
         self._escape_started = None
         if not sequence:
             return ESCAPE
-        return _ESCAPE_SEQUENCES.get(sequence, UNKNOWN)
+        return UNKNOWN if overflow else _ESCAPE_SEQUENCES.get(sequence, UNKNOWN)
 
     def _continue_utf8(self, deadline: float | None) -> str | None:
         """Buffer valid UTF-8 prefixes across polls and reject malformed or truncated sequences."""
@@ -777,12 +859,14 @@ class PosixTerminalBackend:
 
     def _alternate_screen_active(self) -> bool:
         settings = termios.tcgetattr(self._input_fd)
-        termios.tcsetattr(self._input_fd, termios.TCSAFLUSH, _reply_settings(settings))
+        self._startup_input = settings
         try:
+            termios.tcsetattr(self._input_fd, termios.TCSAFLUSH, _reply_settings(settings))
             _write_all(self._output_fd, _QUERY_ALTERNATE_SCREEN)
             report = self._read_report()
         finally:
             termios.tcsetattr(self._input_fd, termios.TCSADRAIN, settings)
+            self._startup_input = None
         return report in _ALTERNATE_SCREEN_ACTIVE
 
     def _read_report(self) -> int | None:
@@ -803,14 +887,18 @@ class PosixTerminalBackend:
         return answer
 
 
+def _clean_iflag(iflag: int) -> int:
+    """Clear input flags that alter case, strip bytes, drop CR, or pause output."""
+    return int(iflag & ~(termios.ISTRIP | int(getattr(termios, "IUCLC", 0)) | termios.IGNCR | termios.IXON))
+
+
 def _reply_settings(settings: list[Any]) -> list[Any]:
     """Let the reply through byte by byte without echoing it onto the screen or pausing output."""
     iflag, oflag, cflag, lflag, ispeed, ospeed, cc = settings
     cc = list(cc)
     cc[termios.VMIN] = 0
     cc[termios.VTIME] = 0
-    clean_iflag = iflag & ~(termios.ISTRIP | termios.IGNCR | termios.IXON)
-    return [clean_iflag, oflag, cflag, lflag & ~(termios.ICANON | termios.ECHO), ispeed, ospeed, cc]
+    return [_clean_iflag(iflag), oflag, cflag, lflag & ~(termios.ICANON | termios.ECHO), ispeed, ospeed, cc]
 
 
 def _hidden_settings(settings: list[Any]) -> list[Any]:
@@ -819,8 +907,7 @@ def _hidden_settings(settings: list[Any]) -> list[Any]:
     cc = list(cc)
     cc[termios.VMIN] = 1
     cc[termios.VTIME] = 0
-    clean_iflag = iflag & ~(termios.ISTRIP | int(getattr(termios, "IUCLC", 0)) | termios.IGNCR | termios.IXON)
-    return [clean_iflag, oflag, cflag, lflag & ~(_echo_flags() | termios.ICANON), ispeed, ospeed, cc]
+    return [_clean_iflag(iflag), oflag, cflag, lflag & ~(_echo_flags() | termios.ICANON), ispeed, ospeed, cc]
 
 
 def _echo_off(settings: list[Any]) -> bool:

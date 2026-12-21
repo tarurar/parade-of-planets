@@ -14,7 +14,7 @@ from parade.errors import ProtectionLostError
 from parade.session import run_read, show_observation_results
 from parade.terminal import ProtectedTerminal, WindowsTerminalBackend
 from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FOCUS_EVENT, ConsoleEvent, FakeKernel32, key_event
-from tests.fake_terminal import ALTERNATE_SCREEN_LOST, HIDDEN_INPUT_LOST, FakeTerminalBackend, keystrokes
+from tests.fake_terminal import ALTERNATE_SCREEN_LOST, HIDDEN_INPUT_LOST, IDLE_POLL, FakeTerminalBackend, keystrokes
 from tests.test_cli import ENTRY_POINTS
 from tests.test_observatory import CAFE_UNDER_STARS
 
@@ -292,9 +292,14 @@ class TestScrollNavigation:
 
         pages = [*backend.pages, backend.visible_screen]
         assert len(pages) == 5
-        for page in pages:
+        expected_rows = [0, 1, 3, 2, 0]
+        for page, row_index in zip(pages, expected_rows, strict=True):
             assert len(_physical_lines(page, cols)) <= 8
-            assert SCROLL_HINT in page
+            if cols == 24:
+                assert SCROLL_HINT in page
+            else:
+                assert f"{row_index + 1}-{row_index + 1}/4" in page
+                assert "Press Enter to exit" in page
         assert rows[0] in pages[0] and rows[1] not in pages[0]
         assert rows[1] in pages[1]
         assert rows[3] in pages[2]
@@ -400,6 +405,74 @@ class TestScrollNavigation:
         assert len(_physical_lines(backend.visible_screen, 24)) <= height
         assert rows[0] in backend.visible_screen
         assert "Press Enter to exit" in backend.visible_screen
+
+    @pytest.mark.parametrize("tiny_size", [(18, 3), (24, 2)], ids=["18x3", "24x2"])
+    def test_ultra_tiny_terminal_shows_resize_prompt_and_recovers_full_row(self, tiny_size: tuple[int, int]) -> None:
+        rows = ['Epoch 2029    " abcdefghij "']
+        backend = _ResizingBackend(keys=["x", "ENTER"], sizes=[tiny_size, (80, 10)])
+
+        with ProtectedTerminal(backend) as terminal:
+            show_observation_results(terminal, rows)
+
+        pages = [*backend.pages, backend.visible_screen]
+        assert len(pages) == 2
+        assert len(_physical_lines(pages[0], tiny_size[0])) <= tiny_size[1]
+        assert "Epoch 2029" not in pages[0]
+        assert "Resize terminal." in pages[0]
+        assert "Press Enter to exit" in pages[0]
+        assert rows[0] in pages[1]
+        assert "Press Enter to exit" in pages[1]
+        assert "Resize" not in pages[1]
+
+    @pytest.mark.parametrize("tiny_size", [(18, 3), (24, 2)], ids=["18x3", "24x2"])
+    def test_ultra_tiny_terminal_recovers_on_idle_resize_without_keypress(self, tiny_size: tuple[int, int]) -> None:
+        class _IdleResizingBackend(_SnapshotBackend):
+            def read_key(self, timeout: float | None = None) -> str | None:
+                key = super().read_key(timeout)
+                if key is None:
+                    self.size = (80, 10)
+                return key
+
+        rows = ['Epoch 2029    " abcdefghij "']
+        backend = _IdleResizingBackend(keys=[IDLE_POLL, "ENTER"], size=tiny_size)
+
+        with ProtectedTerminal(backend) as terminal:
+            show_observation_results(terminal, rows)
+
+        pages = [*backend.pages, backend.visible_screen]
+        assert len(pages) == 2
+        assert "Epoch 2029" not in pages[0]
+        assert pages[0] == "Resize terminal.\nPress Enter to exit"
+        assert rows[0] in pages[1]
+        assert "Press Enter to exit" in pages[1]
+
+    def test_shrinking_while_idle_repacks_without_waiting_for_keypress(self) -> None:
+        class _IdleShrinkingBackend(_SnapshotBackend):
+            def read_key(self, timeout: float | None = None) -> str | None:
+                key = super().read_key(timeout)
+                if key is None:
+                    self.size = (18, 3)
+                return key
+
+        rows = ['Epoch 2029    " abcdefghij "']
+        backend = _IdleShrinkingBackend(keys=[IDLE_POLL, "ENTER"], size=(80, 10))
+
+        with ProtectedTerminal(backend) as terminal:
+            show_observation_results(terminal, rows)
+
+        pages = [*backend.pages, backend.visible_screen]
+        assert len(pages) == 2
+        assert rows[0] in pages[0]
+        assert pages[1] == "Resize terminal.\nPress Enter to exit"
+
+    def test_extremely_small_terminal_truncates_resize_hint_to_width(self) -> None:
+        rows = ['Epoch 2029    " abcdefghij "']
+        backend = FakeTerminalBackend(keys=["ENTER"], size=(4, 1))
+
+        with ProtectedTerminal(backend) as terminal:
+            show_observation_results(terminal, rows)
+
+        assert backend.visible_screen == "Resi"
 
     @pytest.mark.parametrize(("key", "error"), [("CTRL_C", KeyboardInterrupt), ("EOF", EOFError)])
     def test_cancelling_while_scrolling_stops_immediately(self, key: str, error: type[BaseException]) -> None:
@@ -521,6 +594,21 @@ class TestWindowsConsoleScrolling:
             show_observation_results(terminal, rows)
 
         assert console.created_buffers[0].text == _expected_viewport(rows, 15, 5)
+        assert console.original_buffer.text == ""
+
+    def test_exact_width_rows_with_matching_buffer_enter_scrollable_mode_without_scrolling_buffer(self) -> None:
+        rows = [f'Epoch {2026 + index:04d}    "12345678"' for index in range(4)]
+        assert all(len(row) == 24 for row in rows)
+        console = FakeKernel32(events=_windows_key_events("\r"), window=(24, 8), buffer_size=(24, 8))
+
+        with ProtectedTerminal(WindowsTerminalBackend(console)) as terminal:
+            show_observation_results(terminal, rows)
+
+        buffer = console.created_buffers[0]
+        assert SCROLL_HINT in buffer.text
+        assert rows[0] in buffer.text
+        assert rows[1] not in buffer.text
+        assert buffer.cursor[1] < 8
         assert console.original_buffer.text == ""
 
     @pytest.mark.parametrize(

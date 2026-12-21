@@ -526,42 +526,50 @@ class TestReadKey:
         assert first is None
         assert second == "é"
 
-    def test_escape_bytes_arriving_80ms_apart_respect_poll_timeout(self):
+    def test_delayed_csi_sequence_respects_poll_timeout_and_preserves_arrow_and_text(self):
         with TerminalDevice(VirtualTerminal()) as device:
             backend = _hidden_backend(device)
 
-            def type_slow_arrow() -> None:
-                device.type(b"\x1b")
-                time.sleep(0.08)
-                device.type(b"[")
-                time.sleep(0.08)
-                device.type(b"A")
-
-            typer = threading.Thread(target=type_slow_arrow, daemon=True)
-            typer.start()
+            device.type(b"\x1b")
             started = time.monotonic()
             first = backend.read_key(timeout=0.05)
             first_elapsed = time.monotonic() - started
+            device.type(b"[")
             second_started = time.monotonic()
             second = backend.read_key(timeout=0.05)
             second_elapsed = time.monotonic() - second_started
-            typer.join()
+            time.sleep(0.06)
+            device.type(b"Acaf\xc3\xa9 under stars")
+            third = backend.read_key(timeout=0.05)
+            rest = "".join(_read_keys(backend, len("café under stars")))
 
-        assert first is None
-        assert first_elapsed < 0.08
-        assert second_elapsed < 0.08
-        assert second == "UNKNOWN"
+        assert (first, second, third) == (None, None, "UP")
+        assert first_elapsed < 0.09
+        assert second_elapsed < 0.09
+        assert rest == "café under stars"
 
-    def test_escape_sequence_longer_than_32_bytes_finalizes_and_keeps_trailing_bytes(self):
+    def test_expired_bare_escape_leaves_later_ss3_bytes_as_text(self):
         with TerminalDevice(VirtualTerminal()) as device:
             backend = _hidden_backend(device)
-            device.type(b"\x1b[" + b"1" * 30 + b"x")
+            device.type(b"\x1b")
+            first = backend.read_key(timeout=0.05)
+            time.sleep(0.14)
+            device.type(b"OA")
+            read = [backend.read_key(timeout=0.05) for _ in range(3)]
+
+        assert first is None
+        assert read == ["ESCAPE", "O", "A"]
+
+    def test_escape_sequence_longer_than_32_bytes_consumes_final_byte_and_keeps_following_text(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            device.type(b"\x1b[" + b"1" * 50 + b"xy")
 
             first = backend.read_key(timeout=0.05)
             second = backend.read_key(timeout=0.05)
 
         assert first == "UNKNOWN"
-        assert second == "x"
+        assert second == "y"
 
     def test_eof_mid_utf8_returns_invalid_input(self):
         input_read, input_write = os.pipe()
@@ -1056,8 +1064,32 @@ class TestProtectedEntryDuringTheObservation:
         assert elapsed < 1.0
         assert iflag & termios.IXON
 
+    @pytest.mark.skipif(not hasattr(termios, "IUCLC"), reason="IUCLC is not defined on this platform")
+    def test_iuclc_is_cleared_during_startup_type_ahead_and_restored_afterward(self):
+        controller, device = pty.openpty()
+        responder = threading.Thread(target=_answer_queries, args=(controller, [b"Cafe Under Stars\r" + ACTIVE_REPORT]))
+        try:
+            _turn_on_iflag(device, termios.IUCLC)
+            responder.start()
+            backend = PosixTerminalBackend(device, device, reply_timeout=1.0)
+            assert backend.enter_alternate_screen()
+            assert backend.enable_hidden_input()
+            keys: list[str] = []
+            while (key := backend.read_key(timeout=0.2)) != "ENTER":
+                assert key is not None
+                keys.append(key)
+            backend.restore_input()
+            iflag = termios.tcgetattr(device)[0]
+        finally:
+            responder.join(timeout=2.0)
+            os.close(device)
+            os.close(controller)
+
+        assert "".join(keys) == "Cafe Under Stars"
+        assert iflag & termios.IUCLC
+
     def test_reply_settings_clear_iflag_hazards_during_decrqm_and_restore_them(self, monkeypatch):
-        hazards = termios.ISTRIP | termios.IGNCR | termios.IXON
+        hazards = termios.ISTRIP | int(getattr(termios, "IUCLC", 0)) | termios.IGNCR | termios.IXON
         real_write = os.write
         observed: list[int] = []
         terminal = VirtualTerminal("supported")
@@ -1086,6 +1118,7 @@ class TestProtectedEntryDuringTheObservation:
             backend._utf8_pending = b"\xc3"
             backend._escape_pending = b"\x1b["
             backend._escape_started = time.monotonic()
+            backend._escape_overflow = True
 
             backend.restore_input()
 
@@ -1094,6 +1127,7 @@ class TestProtectedEntryDuringTheObservation:
             assert backend._utf8_pending == b""
             assert backend._escape_pending == b""
             assert backend._escape_started is None
+            assert backend._escape_overflow is False
 
     def test_failed_tcsetattr_on_restore_still_flushes_and_propagates(self, monkeypatch):
         flushed: list[int] = []
@@ -1166,4 +1200,25 @@ class TestProtectedEntryDuringTheObservation:
 
         assert str(raised.value) == ALTERNATE_SCREEN_LOST
         assert terminal.alternate_screen == "Epoch: "
+        assert terminal.normal_screen == PROMPT
+
+    def test_echo_turned_on_during_alternate_screen_check_stops_before_prompt(self):
+        class _EchoReturnsDuringCheck(PosixTerminalBackend):
+            def confirm_alternate_screen(self) -> bool:
+                confirmed = super().confirm_alternate_screen()
+                if confirmed:
+                    _turn_on(self._input_fd, termios.ECHO)
+                return confirmed
+
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with (
+            TerminalDevice(terminal) as device,
+            ProtectedTerminal(_EchoReturnsDuringCheck(device.fd, device.fd, reply_timeout=QUICK_REPLY)) as protected,
+            pytest.raises(ProtectionLostError) as raised,
+        ):
+            protected.read_hidden_line("Gravitational constant: ")
+
+        assert str(raised.value) == HIDDEN_INPUT_LOST
+        assert terminal.alternate_screen == ""
         assert terminal.normal_screen == PROMPT

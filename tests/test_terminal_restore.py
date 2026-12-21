@@ -32,6 +32,9 @@ from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
 
 if sys.platform != "win32":
     from tests.pty_harness import (
+        ENTER,
+        LEAVE,
+        QUERY,
         TerminalDevice,
         TerminalSession,
         VirtualTerminal,
@@ -138,7 +141,9 @@ def epoch_calculations(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 def termination_requests() -> Iterator[list[int]]:
     """Record termination requests reaching the handler in place before the observatory, instead of ending pytest."""
     requests: list[int] = []
-    signals = [sig for name in ("SIGTERM", "SIGHUP", "SIGQUIT") if (sig := getattr(signal, name, None)) is not None]
+    signals = [
+        sig for name in ("SIGTERM", "SIGHUP", "SIGQUIT", "SIGINT") if (sig := getattr(signal, name, None)) is not None
+    ]
     previous = {sig: signal.signal(sig, lambda signum, frame: requests.append(signum)) for sig in signals}
     yield requests
     for sig, handler in previous.items():
@@ -230,8 +235,9 @@ class TestTerminationRequest:
         _end(capsys, "interpret", backend)
 
         signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGINT)
 
-        assert termination_requests == [signal.SIGTERM]
+        assert termination_requests == [signal.SIGTERM, signal.SIGINT]
 
     def test_repeated_request_does_not_interrupt_the_restoration(self, capsys, termination_requests):
         backend = _RepeatedTerminationBackend(keys=[*keystrokes(*ENTRIES["interpret"]), TERMINATE])
@@ -248,8 +254,9 @@ class TestTerminationRequest:
         main(["--help"])
 
         signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGINT)
 
-        assert termination_requests == [signal.SIGTERM]
+        assert termination_requests == [signal.SIGTERM, signal.SIGINT]
 
     @posix_only
     def test_sighup_restores_the_terminal_and_returns_129(self, capsys, termination_requests):
@@ -400,6 +407,114 @@ class TestFailedRestoration:
         assert console.input_mode == DEFAULT_INPUT_MODE
         assert console.shows_original_buffer
         assert console.open_handles == set()
+        assert termination_requests == []
+
+    @posix_only
+    def test_sigint_during_posix_tcflush_finishes_restoration_and_returns_130(
+        self, capsys, monkeypatch, termination_requests
+    ):
+        real_tcflush = termios.tcflush
+        flushed: list[int] = []
+
+        def interrupt_during_flush(fd: int, queue: int) -> None:
+            flushed.append(queue)
+            signal.raise_signal(signal.SIGINT)
+            real_tcflush(fd, queue)
+
+        monkeypatch.setattr(termios, "tcflush", interrupt_during_flush)
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            device.type_when_shown("Orbital model: ", f"{INTERPRET_TYPED}\r{TYPEAHEAD}\r")
+            status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            unread = device.read_input(0.2)
+            lflag = termios.tcgetattr(device.fd)[3]
+
+        captured = capsys.readouterr()
+        assert status == 130
+        assert (captured.out, captured.err) == ("", OBSERVATION_CANCELLED)
+        assert flushed == [termios.TCIFLUSH]
+        assert unread == b""
+        assert lflag & termios.ECHO
+        assert lflag & termios.ICANON
+        assert_protected_requests(terminal.alternate_screen_requests)
+        assert terminal.normal_screen == ""
+        assert termination_requests == []
+
+    def test_sigint_during_windows_flush_finishes_restoration_and_returns_130(self, capsys, termination_requests):
+        class _SignallingKernel32(FakeKernel32):
+            def FlushConsoleInputBuffer(self, handle: int) -> int:
+                signal.raise_signal(signal.SIGINT)
+                return super().FlushConsoleInputBuffer(handle)
+
+        console = _SignallingKernel32(typed=f"{INTERPRET_TYPED}\r{TYPEAHEAD}\r")
+
+        status = main(["interpret"], terminal=lambda: WindowsTerminalBackend(console))
+
+        captured = capsys.readouterr()
+        assert status == 130
+        assert (captured.out, captured.err) == ("", OBSERVATION_CANCELLED)
+        assert console.flush_attempts == 1
+        assert console.unread == ""
+        assert console.input_mode == DEFAULT_INPUT_MODE
+        assert console.shows_original_buffer
+        assert console.open_handles == set()
+        assert termination_requests == []
+
+    @posix_only
+    def test_sigterm_after_reply_settings_restores_startup_tty_and_returns_143(
+        self, capsys, monkeypatch, termination_requests
+    ):
+        real_tcsetattr = termios.tcsetattr
+
+        def interrupt_after_reply_settings(fd: int, when: int, attrs: list[object]) -> None:
+            real_tcsetattr(fd, when, attrs)
+            if when == termios.TCSAFLUSH:
+                signal.raise_signal(signal.SIGTERM)
+
+        monkeypatch.setattr(termios, "tcsetattr", interrupt_after_reply_settings)
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            lflag = termios.tcgetattr(device.fd)[3]
+
+        captured = capsys.readouterr()
+        assert status == 143
+        assert (captured.out, captured.err) == ("", OBSERVATION_CANCELLED)
+        assert lflag & termios.ECHO
+        assert lflag & termios.ICANON
+        assert not terminal.on_alternate_screen
+        assert terminal.alternate_screen_requests[0] == ENTER
+        assert terminal.alternate_screen_requests[-1] == LEAVE
+        assert terminal.normal_screen == ""
+        assert termination_requests == []
+
+    @posix_only
+    def test_sigterm_before_startup_finally_restores_startup_tty_and_returns_143(
+        self, capsys, monkeypatch, termination_requests
+    ):
+        real_tcsetattr = termios.tcsetattr
+
+        def interrupt_before_restore(fd: int, when: int, attrs: list[object]) -> None:
+            if when == termios.TCSADRAIN:
+                signal.raise_signal(signal.SIGTERM)
+            real_tcsetattr(fd, when, attrs)
+
+        monkeypatch.setattr(termios, "tcsetattr", interrupt_before_restore)
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            lflag = termios.tcgetattr(device.fd)[3]
+
+        captured = capsys.readouterr()
+        assert status == 143
+        assert (captured.out, captured.err) == ("", OBSERVATION_CANCELLED)
+        assert lflag & termios.ECHO
+        assert lflag & termios.ICANON
+        assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert terminal.normal_screen == ""
         assert termination_requests == []
 
 

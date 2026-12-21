@@ -108,6 +108,7 @@ class FakeKernel32:
     wait_on_empty: bool = False
     wait_fails: bool = False
     window: tuple[int, int] = (80, 25)
+    buffer_size: tuple[int, int] | None = None
     buffers: dict[int, ScreenBuffer] = field(default_factory=dict)
     aliases: dict[int, int] = field(default_factory=dict)
     closed: list[int] = field(default_factory=list)
@@ -121,7 +122,7 @@ class FakeKernel32:
     _idle_callback_ran: bool = False
 
     def __post_init__(self) -> None:
-        self.buffers[_ORIGINAL] = ScreenBuffer(cursor=self.original_cursor, window=self.window)
+        self.buffers[_ORIGINAL] = self._new_buffer(cursor=self.original_cursor)
         encoded = self.typed.encode("utf-16-le", "surrogatepass")
         typed_units = (encoded[i : i + 2].decode("utf-16-le", "surrogatepass") for i in range(0, len(encoded), 2))
         self._events: deque[ConsoleEvent] = deque(
@@ -168,7 +169,7 @@ class FakeKernel32:
     def show_another_buffer(self) -> None:
         """Another program on the console shows a buffer of its own, with the cursor at the top left."""
         self.active = self._new_handle()
-        self.buffers[self.active] = ScreenBuffer(window=self.window)
+        self.buffers[self.active] = self._new_buffer()
 
     def turn_echo_on(self) -> None:
         """Another program on the console turns input echo back on."""
@@ -277,7 +278,7 @@ class FakeKernel32:
         if not self.creates_buffers:
             return INVALID_HANDLE_VALUE
         handle = self._new_handle()
-        self.buffers[handle] = ScreenBuffer(window=self.window)
+        self.buffers[handle] = self._new_buffer()
         return handle
 
     def SetConsoleActiveScreenBuffer(self, handle: int) -> int:
@@ -318,6 +319,10 @@ class FakeKernel32:
         if handle in self.closed:
             return None
         return self.buffers.get(self.aliases.get(handle, handle))
+
+    def _new_buffer(self, *, cursor: tuple[int, int] = (0, 0)) -> ScreenBuffer:
+        size = (80, 25) if self.buffer_size is None else self.buffer_size
+        return ScreenBuffer(cursor=cursor, size=size, window=self.window)
 
     def _new_handle(self) -> int:
         self._next_handle += 1
