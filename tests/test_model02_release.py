@@ -9,7 +9,6 @@ dates, constellations, voids and silent phases are fixed literals taken from
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -87,14 +86,35 @@ FIXED_SILENT_PHASES: tuple[tuple[int, int, tuple[int, ...]], ...] = (
     (9999, 12, (6, 19, 23, 24)),
 )
 
-PDF_LAYOUTS: tuple[tuple[int, int, list[tuple[str, str | None]]], ...] = (
-    (2026, 1, [("2026", None)]),
-    (2027, 2, [("2027", "2028")]),
-    (1, 3, [("0001", "0002"), ("0003", None)]),
-    (2026, 6, [("2026", "2027"), ("2028", "2029"), ("2030", "2031")]),
+PDF_OCCUPIED_HALVES: tuple[tuple[int, int, list[tuple[int, str, str, int]]], ...] = (
+    (2026, 1, [(1, TOP, "2026", 365)]),
+    (2027, 2, [(1, TOP, "2027", 365), (1, BOTTOM, "2028", 366)]),
+    (1, 3, [(1, TOP, "0001", 365), (1, BOTTOM, "0002", 365), (2, TOP, "0003", 365)]),
+    (
+        2026,
+        6,
+        [
+            (1, TOP, "2026", 365),
+            (1, BOTTOM, "2027", 365),
+            (2, TOP, "2028", 366),
+            (2, BOTTOM, "2029", 365),
+            (3, TOP, "2030", 365),
+            (3, BOTTOM, "2031", 365),
+        ],
+    ),
+)
+
+PDF_ODD_BLANK_HALVES: tuple[tuple[int, int, int], ...] = (
+    (2026, 1, 1),
+    (1, 3, 2),
 )
 
 RESULTS_FOOTER = "\nPress Enter to exit"
+
+
+def _assert_no_constant_disclosed(text: str) -> None:
+    assert CAFE_NFC not in text
+    assert CAFE_NFD not in text
 
 
 @dataclass(frozen=True)
@@ -123,9 +143,41 @@ def real_argon2_calls(monkeypatch: pytest.MonkeyPatch) -> list[Argon2Call]:
     assert model02.hash_secret_raw is real_hash_secret_raw
     recorded: list[Argon2Call] = []
 
-    def pass_through(**kwargs: object) -> bytes:
-        digest = real_hash_secret_raw(**kwargs)  # type: ignore[arg-type]
-        recorded.append(Argon2Call(kwargs=dict(kwargs), digest_len=len(digest)))
+    def pass_through(
+        secret: bytes,
+        salt: bytes,
+        time_cost: int,
+        memory_cost: int,
+        parallelism: int,
+        hash_len: int,
+        type: Type,
+        version: int = 19,
+    ) -> bytes:
+        digest = real_hash_secret_raw(
+            secret=secret,
+            salt=salt,
+            time_cost=time_cost,
+            memory_cost=memory_cost,
+            parallelism=parallelism,
+            hash_len=hash_len,
+            type=type,
+            version=version,
+        )
+        recorded.append(
+            Argon2Call(
+                kwargs={
+                    "secret": secret,
+                    "salt": salt,
+                    "time_cost": time_cost,
+                    "memory_cost": memory_cost,
+                    "parallelism": parallelism,
+                    "hash_len": hash_len,
+                    "type": type,
+                    "version": version,
+                },
+                digest_len=len(digest),
+            )
+        )
         return digest
 
     monkeypatch.setattr(model02, "hash_secret_raw", pass_through)
@@ -257,14 +309,15 @@ class TestModel02ReferenceObservations:
     def test_unknown_phase_in_2026_preserves_alignment(
         self, capsys: pytest.CaptureFixture[str], real_argon2_calls: list[Argon2Call]
     ) -> None:
-        reading = read_constellation_chart([24, "?", 9], 2026, CAFE_NFC, orbital_model="02")
         keys = [*keystrokes("02", "2026", CAFE_NFD, "24,?,9", ""), "ENTER"]
+
+        reading = read_constellation_chart([24, "?", 9], 2026, CAFE_NFC, orbital_model="02")
         status, screen, outside, on_alt, hidden = _run_fake_cli("read", capsys, keys)
 
         assert reading == "c?t"
         assert status == 0
         assert 'Epoch 2026    "c?t"' in screen
-        assert CAFE_NFD not in screen + outside
+        _assert_no_constant_disclosed(screen + outside)
         assert outside == ""
         assert not on_alt
         assert not hidden
@@ -320,7 +373,7 @@ class TestCrossPlatformSessionsRelease:
 
         assert status == 0
         assert "Epoch 2026    Cycle 1    Phase 24" in screen
-        assert CAFE_NFC not in screen + outside
+        _assert_no_constant_disclosed(screen + outside)
         assert outside == ""
         assert not on_alt
         assert not hidden
@@ -336,7 +389,7 @@ class TestCrossPlatformSessionsRelease:
 
         assert status == 0
         assert 'Epoch 2026    Cycle 3    Phase 9    "t"' in screen
-        assert CAFE_NFC not in screen + outside
+        _assert_no_constant_disclosed(screen + outside)
         assert outside == ""
         assert not on_alt
         assert not hidden
@@ -352,7 +405,7 @@ class TestCrossPlatformSessionsRelease:
 
         assert status == 0
         assert "Epoch 2026    Orbital model 02\nJanuary     24\nFebruary     9\nMarch        9\n" in screen
-        assert CAFE_NFC not in screen + outside
+        _assert_no_constant_disclosed(screen + outside)
         assert "cat" not in screen + outside
         assert outside == ""
         assert not on_alt
@@ -375,7 +428,7 @@ class TestCrossPlatformSessionsRelease:
         assert 'Epoch 2027    "cat"' in solo_screen
         assert RESULTS_FOOTER in series_screen
         assert RESULTS_FOOTER in solo_screen
-        assert CAFE_NFC not in series_screen + series_out + solo_screen + solo_out
+        _assert_no_constant_disclosed(series_screen + series_out + solo_screen + solo_out)
         assert series_out == ""
         assert solo_out == ""
         assert not (series_alt or series_hidden or solo_alt or solo_hidden)
@@ -387,11 +440,8 @@ class TestCrossPlatformSessionsRelease:
     def test_windows_console_read_session_recovers_reference_and_restores_console(
         self, capsys: pytest.CaptureFixture[str], real_argon2_calls: list[Argon2Call]
     ) -> None:
-        console = FakeKernel32()
+        console = FakeKernel32(typed=f"02\r2026\r{CAFE_NFD}\r24,9,9\r\r\r")
         backend = WindowsTerminalBackend(console)
-        keys = [*keystrokes("02", "2026", CAFE_NFC, "24,9,9", ""), "ENTER"]
-        reader: Callable[[], str] = iter(keys).__next__
-        backend.read_key = reader  # type: ignore[method-assign]
 
         status = main(["read"], terminal=lambda: backend)
 
@@ -399,7 +449,7 @@ class TestCrossPlatformSessionsRelease:
         buffer_text = "".join(buffer.text for buffer in console.created_buffers)
         assert status == 0
         assert 'Epoch 2026    "cat"' in buffer_text
-        assert CAFE_NFC not in buffer_text + console.original_buffer.text + captured.out + captured.err
+        _assert_no_constant_disclosed(buffer_text + console.original_buffer.text + captured.out + captured.err)
         assert captured.out == ""
         assert captured.err == ""
         assert console.original_buffer.text == ""
@@ -412,35 +462,48 @@ class TestCrossPlatformSessionsRelease:
 
 class TestFinishedPdfRelease:
     @pytest.mark.parametrize(
-        ("start", "years", "expected_halves"),
-        [pytest.param(s, y, h, id=f"{s:04d}-{y}y") for s, y, h in PDF_LAYOUTS],
+        ("start", "years", "occupied_halves"),
+        [pytest.param(s, y, h, id=f"{s:04d}-{y}y") for s, y, h in PDF_OCCUPIED_HALVES],
     )
     def test_each_occupied_half_identifies_epoch_and_model_in_black(
         self,
         tmp_path: Path,
         start: int,
         years: int,
-        expected_halves: list[tuple[str, str | None]],
+        occupied_halves: list[tuple[int, str, str, int]],
     ) -> None:
         pdf_path = tmp_path / f"ephemeris_{start:04d}_{years}y.pdf"
+
         render_ephemeris_pdf(start, years, str(pdf_path))
         pages = read_pages(str(pdf_path))
 
-        assert len(pages) == len(expected_halves)
-        for index, (page, (top_epoch, bottom_epoch)) in enumerate(zip(pages, expected_halves, strict=True), start=1):
+        expected_pages = (years + 1) // 2
+        assert len(pages) == expected_pages
+        for index, page in enumerate(pages, start=1):
             footers = [text.text for text in page.texts if PAGE_NUMBER.fullmatch(text.text)]
-            assert footers == [f"[{index}/{len(expected_halves)}]"]
+            assert footers == [f"[{index}/{expected_pages}]"]
             assert page.colors
             assert all(is_black(color) for color in page.colors)
+        for page_index, half, epoch, expected_days in occupied_halves:
+            page = pages[page_index - 1]
+            assert_heading(page, half, epoch)
+            assert_planetary_arc(page, half)
+            assert_month_grid(half_of(page, half))
+            assert_blank_days(half_of(page, half), expected_days)
 
-            for half, epoch in ((TOP, top_epoch), (BOTTOM, bottom_epoch)):
-                if epoch is None:
-                    empty_half = half_of(page, half)
-                    assert empty_half.texts == []
-                    assert empty_half.paths == []
-                else:
-                    assert_heading(page, half, epoch)
-                    assert_planetary_arc(page, half)
-                    assert_month_grid(half_of(page, half))
-                    expected_days = 366 if epoch == "2028" else 365
-                    assert_blank_days(half_of(page, half), expected_days)
+    @pytest.mark.parametrize(
+        ("start", "years", "expected_pages"),
+        [pytest.param(s, y, p, id=f"{s:04d}-{y}y") for s, y, p in PDF_ODD_BLANK_HALVES],
+    )
+    def test_odd_year_counts_leave_final_lower_half_blank(
+        self, tmp_path: Path, start: int, years: int, expected_pages: int
+    ) -> None:
+        pdf_path = tmp_path / f"ephemeris_odd_{start:04d}_{years}y.pdf"
+
+        render_ephemeris_pdf(start, years, str(pdf_path))
+        pages = read_pages(str(pdf_path))
+
+        assert len(pages) == expected_pages
+        empty_half = half_of(pages[-1], BOTTOM)
+        assert empty_half.texts == []
+        assert empty_half.paths == []

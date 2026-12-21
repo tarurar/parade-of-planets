@@ -210,6 +210,7 @@ class TestPublicUnknownPhase:
         self, epoch_key_spy: list[tuple[bytes, int]], bad_token: object
     ) -> None:
         with pytest.raises(InvalidPhaseError) as caught:
+            # Intentional non-int/non-'?' token to verify runtime phase validation rejects it.
             read_constellation_chart([24, bad_token, 9], 2026, CAFE_UNDER_STARS)  # type: ignore[list-item]
 
         assert caught.value.cycle == 2

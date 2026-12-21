@@ -113,7 +113,16 @@ def cached_epoch_keys(monkeypatch: pytest.MonkeyPatch, derived_epoch_keys: dict[
 
 
 class TestInvalidBodyValidation:
-    @pytest.mark.parametrize("body", INVALID_BODIES)
+    def test_validate_celestial_body_rejects_empty_string(self) -> None:
+        with pytest.raises(InvalidConstellationError) as excinfo:
+            validate_celestial_body("")
+
+        error = excinfo.value
+        assert isinstance(error, ParadeError)
+        assert isinstance(error, ValueError)
+        assert error.reason == "invalid_body"
+
+    @pytest.mark.parametrize("body", [item for item in INVALID_BODIES if item])
     def test_validate_celestial_body_raises_safe_constellation_error(self, body: str) -> None:
         with pytest.raises(InvalidConstellationError) as excinfo:
             validate_celestial_body(body)
@@ -122,10 +131,18 @@ class TestInvalidBodyValidation:
         assert isinstance(error, ParadeError)
         assert isinstance(error, ValueError)
         assert error.reason == "invalid_body"
-        if body:
-            assert body not in str(error)
+        assert body not in str(error)
 
-    @pytest.mark.parametrize("body", INVALID_BODIES)
+    def test_observe_phase_rejects_empty_body_before_epoch_calculation(
+        self, epoch_calculations: list[tuple[bytes, int]]
+    ) -> None:
+        with pytest.raises(InvalidConstellationError) as excinfo:
+            observe_phase("", 2026, 1, CAFE_UNDER_STARS)
+
+        assert excinfo.value.reason == "invalid_body"
+        assert epoch_calculations == []
+
+    @pytest.mark.parametrize("body", [item for item in INVALID_BODIES if item])
     def test_observe_phase_rejects_invalid_body_before_epoch_calculation(
         self, epoch_calculations: list[tuple[bytes, int]], body: str
     ) -> None:
@@ -134,8 +151,7 @@ class TestInvalidBodyValidation:
 
         error = excinfo.value
         assert error.reason == "invalid_body"
-        if body:
-            assert body not in str(error)
+        assert body not in str(error)
         assert epoch_calculations == []
 
 
@@ -160,10 +176,10 @@ class TestObservePhasePreValidation:
         self, epoch_calculations: list[tuple[bytes, int]], cycle: object
     ) -> None:
         with pytest.raises(InvalidCycleError) as excinfo:
+            # Intentional invalid cycle types to verify runtime validation rejects them safely.
             observe_phase("c", 2026, cycle, CAFE_UNDER_STARS)  # type: ignore[arg-type]
 
-        if cycle == 47:
-            assert "47" not in str(excinfo.value)
+        assert "47" not in str(excinfo.value)
         assert epoch_calculations == []
 
     @pytest.mark.parametrize("epoch", [0, 10000, -1, True])

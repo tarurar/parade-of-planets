@@ -30,6 +30,13 @@ markers = [
 [tool.coverage.run]
 omit = ["parade/cli.py", "parade/__main__.py", "parade/print/cli.py"]
 
+[tool.coverage.paths]
+source = [
+    "parade/",
+    "*/parade/",
+    "*\\parade\\",
+]
+
 [tool.ruff]
 target-version = "py312"
 line-length = 120
@@ -60,5 +67,7 @@ module = "reportlab.*"
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
+# Compiled CFFI extension from argon2-cffi ships no type stubs; imported in
+# parade/model02.py for ARGON2_MEMORY_ALLOCATION_ERROR and ARGON2_THREAD_FAIL.
 module = "_argon2_cffi_bindings"
 ignore_missing_imports = true

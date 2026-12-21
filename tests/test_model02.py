@@ -232,14 +232,35 @@ class TestAvailablePhases:
         assert len(available) == 27
         assert list(available) == sorted(set(available))
 
-    @pytest.mark.parametrize("epoch", [1, 1900, 2000, 2026, 2028, 9999])
-    @pytest.mark.parametrize("cycle", range(1, 13))
-    def test_available_and_silent_phases_partition_the_real_days(self, epoch, cycle):
+    @pytest.mark.parametrize(
+        ("epoch", "february_days"),
+        [(1, 28), (1900, 28), (2000, 29), (2026, 28), (2028, 29), (9999, 28)],
+    )
+    @pytest.mark.parametrize(
+        ("cycle", "month_days"),
+        [
+            (1, 31),
+            (2, None),
+            (3, 31),
+            (4, 30),
+            (5, 31),
+            (6, 30),
+            (7, 31),
+            (8, 31),
+            (9, 30),
+            (10, 31),
+            (11, 30),
+            (12, 31),
+        ],
+    )
+    def test_available_and_silent_phases_partition_the_real_days(self, epoch, february_days, cycle, month_days):
+        expected_days = february_days if month_days is None else month_days
+
         available = available_phases(epoch, cycle)
         silent = silent_phases(epoch, cycle)
 
         assert set(available).isdisjoint(silent)
-        assert set(available) | set(silent) == set(range(1, len(available) + len(silent) + 1))
+        assert set(available) | set(silent) == set(range(1, expected_days + 1))
         assert list(silent) == sorted(silent)
 
     @pytest.mark.parametrize("model", ["2", "02", 2])

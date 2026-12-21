@@ -6,12 +6,16 @@ import sysconfig
 
 import pytest
 
+from parade.print import cli as print_cli
 from parade.print.cli import _default_filename, main
 from tests.ephemeris_halves import BOTTOM, TOP, assert_heading, assert_planetary_arc, half_of
 from tests.pdf_layout import read_pages
 
 _COUNT_ERROR = "Epoch count must be at least 1."
 _RANGE_ERROR = "First and last epochs must be between 0001 and 9999."
+_INVALID_ARGS_ERROR = "Invalid printing arguments. Run 'parade-print --help' to see the options."
+_RENDER_FAILED_ERROR = "Unable to write the ephemeris PDF."
+_SENTINEL = "fictional-sentinel-42"
 
 _REJECTED_RANGES = [
     pytest.param("2026", "0", _COUNT_ERROR, id="zero-count"),
@@ -97,6 +101,47 @@ class TestPrintCli:
         with pytest.raises(SystemExit):
             main(["--start", "2026"])
 
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            pytest.param(["--start", "2026", "--years", "2", "--constant", _SENTINEL], id="obsolete-constant"),
+            pytest.param(["--start", "2026", "--years", "2", "-g", _SENTINEL], id="obsolete-short-constant"),
+            pytest.param(["--start", "2026", "--years", "2", f"--constellation={_SENTINEL}"], id="obsolete-eq"),
+            pytest.param(["--start", _SENTINEL, "--years", "2"], id="non-numeric-start"),
+            pytest.param(["--start", "2026", "--years", _SENTINEL], id="non-numeric-years"),
+            pytest.param(["--start", "2026", "--years", "2", _SENTINEL], id="extra-positional"),
+        ],
+    )
+    def test_rejects_invalid_arguments_without_echoing_private_text(self, capsys, tmp_path, monkeypatch, argv):
+        monkeypatch.chdir(tmp_path)
+
+        with pytest.raises(SystemExit) as excinfo:
+            main(argv)
+
+        captured = capsys.readouterr()
+        assert excinfo.value.code == 2
+        assert captured.out == ""
+        assert captured.err == f"{_INVALID_ARGS_ERROR}\n"
+        assert _SENTINEL not in captured.out + captured.err
+        assert "--constant" not in captured.err
+        assert list(tmp_path.iterdir()) == []
+
+    def test_reports_renderer_failure_without_traceback_or_details(self, capsys, tmp_path, monkeypatch):
+        def failing_render(start: int, years: int, output: str) -> None:
+            raise OSError(_SENTINEL)
+
+        monkeypatch.setattr(print_cli, "render_ephemeris_pdf", failing_render)
+
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--start", "2026", "--years", "2", "--output", str(tmp_path / "out.pdf")])
+
+        captured = capsys.readouterr()
+        assert excinfo.value.code == 1
+        assert captured.out == ""
+        assert captured.err == f"{_RENDER_FAILED_ERROR}\n"
+        assert _SENTINEL not in captured.out + captured.err
+        assert "Traceback" not in captured.err
+
 
 def _installed_command() -> list[str]:
     script = shutil.which("parade-print", path=sysconfig.get_path("scripts"))
@@ -178,3 +223,47 @@ class TestPrintEntryPoints:
         assert result.returncode != 0
         assert result.stderr.strip() == _RANGE_ERROR
         assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("command", _ENTRY_POINTS)
+    @pytest.mark.parametrize(
+        "extra_args",
+        [
+            pytest.param(["--start", "2026", "--years", "2", "--constant", _SENTINEL], id="obsolete-constant"),
+            pytest.param(["--start", _SENTINEL, "--years", "2"], id="invalid-start"),
+        ],
+    )
+    def test_subprocess_rejects_private_or_invalid_arguments_safely(self, tmp_path, command, extra_args):
+        result = subprocess.run(
+            [*command(), *extra_args],
+            cwd=tmp_path,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 2
+        assert result.stdout == ""
+        assert result.stderr == f"{_INVALID_ARGS_ERROR}\n"
+        assert _SENTINEL not in result.stdout + result.stderr
+        assert "Traceback" not in result.stderr
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("command", _ENTRY_POINTS)
+    def test_subprocess_reports_unwritable_output_safely(self, tmp_path, command):
+        missing_dir = tmp_path / _SENTINEL / "out.pdf"
+
+        result = subprocess.run(
+            [*command(), "--start", "2026", "--years", "2", "--output", str(missing_dir)],
+            cwd=tmp_path,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert result.stderr == f"{_RENDER_FAILED_ERROR}\n"
+        assert _SENTINEL not in result.stdout + result.stderr
+        assert "Traceback" not in result.stderr

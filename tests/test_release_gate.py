@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from tests.release_gate import (
+    REQUIRED_RELEASE_TESTS,
+    ReleaseCollector,
     ReleaseSummary,
     evaluate_matrix_summaries,
     evaluate_release_summary,
@@ -18,16 +20,19 @@ from tests.release_gate import (
 
 
 def _passing(platform: str = "linux", system: str = "Linux") -> ReleaseSummary:
+    total = len(REQUIRED_RELEASE_TESTS)
     return ReleaseSummary(
         platform=platform,
         system=system,
         python="3.13.0",
         exit_code=0,
-        selected=12,
-        passed=12,
+        selected=total,
+        passed=total,
+        deselected_release=0,
         skipped=0,
         failed=0,
         errors=0,
+        passed_tests=REQUIRED_RELEASE_TESTS,
     )
 
 
@@ -37,6 +42,34 @@ def _write_summary(directory: Path, summary: ReleaseSummary) -> Path:
     return path
 
 
+class TestReleaseSummaryInvariants:
+    @pytest.mark.parametrize(
+        "field_name",
+        ["selected", "passed", "deselected_release", "skipped", "failed", "errors"],
+    )
+    def test_rejects_negative_counts(self, field_name: str) -> None:
+        kwargs = _passing().to_dict()
+        kwargs["passed_tests"] = REQUIRED_RELEASE_TESTS
+        kwargs[field_name] = -1
+
+        with pytest.raises(ValueError, match=field_name):
+            ReleaseSummary(**kwargs)
+
+    def test_rejects_negative_counts_in_loaded_json(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        for name, label in (("linux", "Linux"), ("darwin", "Darwin"), ("win32", "Windows")):
+            payload = _passing(name, label).to_dict()
+            if name == "win32":
+                payload["skipped"] = -1
+                payload["failed"] = -1
+                payload["errors"] = -1
+            (tmp_path / f"release-summary-{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+        status = verify_matrix_dir(tmp_path, needs_result="success")
+
+        assert status == 1
+        assert "invalid release summary" in capsys.readouterr().err.lower()
+
+
 class TestEvaluateReleaseSummary:
     def test_accepts_full_pass_with_zero_skips(self) -> None:
         reasons = evaluate_release_summary(_passing())
@@ -44,42 +77,81 @@ class TestEvaluateReleaseSummary:
         assert reasons == []
 
     def test_rejects_zero_selected_tests(self) -> None:
-        summary = ReleaseSummary("linux", "Linux", "3.13.0", 0, 0, 0, 0, 0, 0)
+        summary = ReleaseSummary("linux", "Linux", "3.13.0", 0, 0, 0, 0, 0, 0, 0, ())
 
         reasons = evaluate_release_summary(summary)
 
         assert any("no release tests" in reason.lower() for reason in reasons)
 
+    def test_rejects_any_deselected_release_test(self) -> None:
+        summary = ReleaseSummary(
+            "linux",
+            "Linux",
+            "3.13.0",
+            0,
+            len(REQUIRED_RELEASE_TESTS),
+            len(REQUIRED_RELEASE_TESTS),
+            1,
+            0,
+            0,
+            0,
+            REQUIRED_RELEASE_TESTS,
+        )
+
+        reasons = evaluate_release_summary(summary)
+
+        assert any("deselected" in reason.lower() for reason in reasons)
+
+    def test_rejects_partial_selection_missing_full_2gib_reference_tests(self) -> None:
+        sole_test = (REQUIRED_RELEASE_TESTS[0],)
+        summary = ReleaseSummary("linux", "Linux", "3.13.0", 0, 1, 1, 71, 0, 0, 0, sole_test)
+
+        reasons = evaluate_release_summary(summary)
+
+        assert any("deselected" in reason.lower() for reason in reasons)
+        assert any("missing" in reason.lower() and "required release" in reason.lower() for reason in reasons)
+
     def test_rejects_any_skipped_release_test(self) -> None:
-        summary = ReleaseSummary("win32", "Windows", "3.13.0", 0, 12, 11, 1, 0, 0)
+        partial = REQUIRED_RELEASE_TESTS[:-1]
+        summary = ReleaseSummary(
+            "win32", "Windows", "3.13.0", 0, len(REQUIRED_RELEASE_TESTS), len(partial), 0, 1, 0, 0, partial
+        )
 
         reasons = evaluate_release_summary(summary)
 
         assert any("skipped" in reason.lower() for reason in reasons)
 
     def test_rejects_failed_test_even_if_exit_code_zero(self) -> None:
-        summary = ReleaseSummary("darwin", "Darwin", "3.13.0", 0, 12, 11, 0, 1, 0)
+        partial = REQUIRED_RELEASE_TESTS[:-1]
+        summary = ReleaseSummary(
+            "darwin", "Darwin", "3.13.0", 0, len(REQUIRED_RELEASE_TESTS), len(partial), 0, 0, 1, 0, partial
+        )
 
         reasons = evaluate_release_summary(summary)
 
         assert any("failed" in reason.lower() for reason in reasons)
 
     def test_rejects_setup_or_teardown_error(self) -> None:
-        summary = ReleaseSummary("linux", "Linux", "3.13.0", 0, 12, 12, 0, 0, 1)
+        total = len(REQUIRED_RELEASE_TESTS)
+        summary = ReleaseSummary("linux", "Linux", "3.13.0", 0, total, total, 0, 0, 0, 1, REQUIRED_RELEASE_TESTS)
 
         reasons = evaluate_release_summary(summary)
 
         assert any("error" in reason.lower() for reason in reasons)
 
     def test_rejects_nonzero_pytest_exit_code(self) -> None:
-        summary = ReleaseSummary("linux", "Linux", "3.13.0", 5, 12, 12, 0, 0, 0)
+        total = len(REQUIRED_RELEASE_TESTS)
+        summary = ReleaseSummary("linux", "Linux", "3.13.0", 5, total, total, 0, 0, 0, 0, REQUIRED_RELEASE_TESTS)
 
         reasons = evaluate_release_summary(summary)
 
         assert any("exit code" in reason.lower() for reason in reasons)
 
     def test_rejects_pass_count_mismatch(self) -> None:
-        summary = ReleaseSummary("linux", "Linux", "3.13.0", 0, 12, 10, 0, 0, 0)
+        partial = REQUIRED_RELEASE_TESTS[:-2]
+        summary = ReleaseSummary(
+            "linux", "Linux", "3.13.0", 0, len(REQUIRED_RELEASE_TESTS), len(partial), 0, 0, 0, 0, partial
+        )
 
         reasons = evaluate_release_summary(summary)
 
@@ -119,10 +191,13 @@ class TestEvaluateMatrixSummaries:
         assert any("duplicate" in reason.lower() for reason in reasons)
 
     def test_rejects_skipped_test_on_one_platform(self) -> None:
+        partial = REQUIRED_RELEASE_TESTS[:-1]
         summaries = [
             _passing("linux", "Linux"),
             _passing("darwin", "Darwin"),
-            ReleaseSummary("win32", "Windows", "3.13.0", 0, 12, 11, 1, 0, 0),
+            ReleaseSummary(
+                "win32", "Windows", "3.13.0", 0, len(REQUIRED_RELEASE_TESTS), len(partial), 0, 1, 0, 0, partial
+            ),
         ]
 
         reasons = evaluate_matrix_summaries(summaries)
@@ -188,10 +263,11 @@ class TestRunReleaseTests:
         summary_path = tmp_path / "summary.json"
         seen_args: list[str] = []
 
-        def fake_runner(args: list[str], collector: object) -> int:
+        def fake_runner(args: list[str], collector: ReleaseCollector) -> int:
             seen_args.extend(args)
-            collector.selected = 3  # type: ignore[attr-defined]
-            collector.passed = 3  # type: ignore[attr-defined]
+            collector.selected = len(REQUIRED_RELEASE_TESTS)
+            collector.passed = len(REQUIRED_RELEASE_TESTS)
+            collector.passed_tests = list(REQUIRED_RELEASE_TESTS)
             return 0
 
         status = run_release_tests(summary_path=summary_path, runner=fake_runner)
@@ -200,19 +276,22 @@ class TestRunReleaseTests:
         payload = json.loads(summary_path.read_text(encoding="utf-8"))
         assert status == 0
         assert seen_args == ["-m", "release", "-v", "--no-cov", "-W", "error"]
-        assert payload["selected"] == 3
-        assert payload["passed"] == 3
+        assert payload["selected"] == len(REQUIRED_RELEASE_TESTS)
+        assert payload["passed"] == len(REQUIRED_RELEASE_TESTS)
+        assert payload["deselected_release"] == 0
         assert payload["skipped"] == 0
+        assert payload["passed_tests"] == list(REQUIRED_RELEASE_TESTS)
         assert "host-only" in captured.out.lower()
         assert "linux, darwin, and win32" in captured.out.lower()
 
     def test_fails_when_runner_reports_skipped_test(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         summary_path = tmp_path / "summary.json"
 
-        def fake_runner(args: list[str], collector: object) -> int:
-            collector.selected = 3  # type: ignore[attr-defined]
-            collector.passed = 2  # type: ignore[attr-defined]
-            collector.skipped = 1  # type: ignore[attr-defined]
+        def fake_runner(args: list[str], collector: ReleaseCollector) -> int:
+            collector.selected = len(REQUIRED_RELEASE_TESTS)
+            collector.passed = len(REQUIRED_RELEASE_TESTS) - 1
+            collector.skipped = 1
+            collector.passed_tests = list(REQUIRED_RELEASE_TESTS[:-1])
             return 0
 
         status = run_release_tests(summary_path=summary_path, runner=fake_runner)
@@ -222,6 +301,29 @@ class TestRunReleaseTests:
         assert status == 1
         assert payload["skipped"] == 1
         assert "skipped" in captured.err.lower()
+
+    def test_fails_when_runner_runs_only_non_argon2_constant_check(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        summary_path = tmp_path / "summary.json"
+
+        def filtered_runner(args: list[str], collector: ReleaseCollector) -> int:
+            return int(
+                pytest.main(
+                    [*args, "-k", "argon2id_constants_match_rfc9106_profile"],
+                    plugins=[collector],
+                )
+            )
+
+        status = run_release_tests(summary_path=summary_path, runner=filtered_runner)
+
+        captured = capsys.readouterr()
+        payload = json.loads(summary_path.read_text(encoding="utf-8"))
+        assert status == 1
+        assert payload["selected"] == 1
+        assert payload["deselected_release"] > 0
+        assert "deselected" in captured.err.lower()
+        assert "missing" in captured.err.lower()
 
     def test_cli_verify_matrix_flag(self, tmp_path: Path) -> None:
         for name, label in (("linux", "Linux"), ("darwin", "Darwin"), ("win32", "Windows")):

@@ -69,7 +69,7 @@ def read_constellation_chart(
     """
     parse_orbital_model(orbital_model)
     validate_epoch(epoch)
-    _validate_position_count(len(phases), "Chart")
+    _validate_chart_length(len(phases))
     validated = [
         _validate_read_phase(phase, epoch, cycle, orbital_model) for cycle, phase in enumerate(phases, start=1)
     ]
@@ -102,9 +102,9 @@ def _validate_read_phase(phase: int | str, epoch: int, cycle: int, orbital_model
     return validate_phase(phase, epoch, cycle, orbital_model=orbital_model)
 
 
-def _validate_position_count(count: int, subject: str) -> None:
+def _validate_chart_length(count: int) -> None:
     if not 0 < count <= MAX_CYCLE:
-        raise ValueError(f"{subject} must have one to twelve positions.")
+        raise ValueError("Chart must have one to twelve positions.")
 
 
 def _epoch_key(constant: str, epoch: int, orbital_model: str | int) -> bytes:

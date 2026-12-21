@@ -18,10 +18,15 @@ jobs:
         include:
           - os: ubuntu-latest
             expected_platform: linux
+            cov_fail_under: 90
           - os: macos-latest
             expected_platform: darwin
+            cov_fail_under: 90
           - os: windows-latest
             expected_platform: win32
+            # POSIX termios backend (~12.7% of parade/) cannot run on win32;
+            # full >=90% combined coverage is enforced in the release-gate job.
+            cov_fail_under: 85
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -50,10 +55,21 @@ jobs:
           python -m mypy --platform win32 parade/
 
       - name: Full test suite with coverage
-        run: python -m pytest tests/
+        env:
+          COVERAGE_FILE: .coverage.${{ matrix.expected_platform }}
+        run: python -m pytest tests/ --cov-fail-under=${{ matrix.cov_fail_under }}
 
       - name: Model 02 release compatibility gate (zero skips)
         run: python -m tests.release_gate --summary "release-summary-${{ matrix.expected_platform }}.json"
+
+      - name: Upload coverage data artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.expected_platform }}
+          path: .coverage.${{ matrix.expected_platform }}
+          include-hidden-files: true
+          if-no-files-found: warn
 
       - name: Upload release summary artifact
         if: always()
@@ -77,6 +93,9 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Install coverage tool
+        run: python -m pip install coverage
+
       - name: Download release summary artifacts
         continue-on-error: true
         uses: actions/download-artifact@v4
@@ -84,6 +103,19 @@ jobs:
           pattern: release-summary-*
           path: release-summaries
           merge-multiple: true
+
+      - name: Download coverage artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          path: coverage-data
+          merge-multiple: true
+
+      - name: Verify combined cross-platform coverage (>= 90%)
+        run: |
+          python -m coverage combine coverage-data/.coverage.linux coverage-data/.coverage.darwin coverage-data/.coverage.win32
+          python -m coverage report --show-missing --fail-under=90
 
       - name: Verify Linux, macOS and Windows all passed with zero skips
         run: python -m tests.release_gate --verify-matrix release-summaries --needs-result "${{ needs.release-check.result }}"

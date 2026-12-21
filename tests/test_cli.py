@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -13,8 +14,11 @@ from pathlib import Path
 
 import pytest
 
+from parade import observatory
 from parade.cli import main
-from tests.fake_terminal import FakeTerminalBackend
+from parade.terminal import WindowsTerminalBackend
+from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FakeKernel32
+from tests.fake_terminal import FakeTerminalBackend, keystrokes
 
 SENTINEL = "fictional-sentinel-phrase-42"
 ALTERNATE_SCREEN_REQUIRED = "Alternate screen required. Run this command in a terminal that supports it.\n"
@@ -295,5 +299,136 @@ class TestUnexpectedFailure:
         status = main()
 
         captured = capsys.readouterr()
-        assert status != 0
+        assert status == 2
+        assert captured.err == "Unknown command or option. Run 'parade --help' to see the observation commands.\n"
         assert SENTINEL not in captured.out + captured.err
+
+    def test_reads_help_argument_from_process_argv_by_default(self, capsys, monkeypatch):
+        monkeypatch.setattr(sys, "argv", ["parade", "--help"])
+
+        status = main()
+
+        captured = capsys.readouterr()
+        assert status == 0
+        assert "usage: parade <command>" in captured.out
+        assert captured.err == ""
+
+
+_PORTABLE_CONSTANT = "café under stars"
+_PORTABLE_EPOCH_KEY = bytes.fromhex("10c59c0da91774b636164253553344f11f56ea1a7290ae7ec61891097a87c484")
+_PORTABLE_PRIVATE_ENV = {
+    name: f"{SENTINEL} {name}"
+    for name in (
+        "PARADE_CONSTANT",
+        "PARADE_GRAVITATIONAL_CONSTANT",
+        "GRAVITATIONAL_CONSTANT",
+        "PARADE_CONSTELLATION",
+        "PARADE_BODY",
+        "PARADE_PHASES",
+        "PARADE_SECRET",
+    )
+}
+_PORTABLE_PRIVATE_FILES = {
+    ".parade": f"constant={SENTINEL}\n",
+    ".env": f"PARADE_CONSTANT={SENTINEL}\n",
+    "constant.txt": f"{SENTINEL}\n",
+    ".config/parade/constant": f"{SENTINEL}\n",
+}
+_PORTABLE_SESSION_INPUTS: dict[str, tuple[list[str], str]] = {
+    "observe": ([*keystrokes("02", "2026", "1", _PORTABLE_CONSTANT, _PORTABLE_CONSTANT, "c"), "ENTER"], "Phase 24"),
+    "interpret": ([*keystrokes("02", "2026", "3", _PORTABLE_CONSTANT, "9"), "ENTER"], '"t"'),
+    "chart": (keystrokes("02", "2026", _PORTABLE_CONSTANT, _PORTABLE_CONSTANT, "cat", "", ""), "January     24"),
+    "read": ([*keystrokes("02", "2026", _PORTABLE_CONSTANT, "24,9,9", ""), "ENTER"], '"cat"'),
+}
+
+
+def _plant_private_workspace(workspace: Path) -> dict[str, bytes]:
+    planted: dict[str, bytes] = {}
+    for relative, content in _PORTABLE_PRIVATE_FILES.items():
+        path = workspace / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = content.encode("utf-8")
+        path.write_bytes(raw)
+        planted[relative] = raw
+    return planted
+
+
+def _workspace_snapshot(workspace: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(workspace).as_posix(): path.read_bytes()
+        for path in sorted(workspace.rglob("*"))
+        if path.is_file()
+    }
+
+
+class TestPortablePrivacyAndLogs:
+    """Cross-platform privacy checks (env vars, planted files, logs) that run on Linux, macOS and Windows."""
+
+    @pytest.mark.parametrize("command", COMMANDS)
+    def test_ignores_private_environment_and_files_and_logs_nothing(
+        self, tmp_path: Path, capsys, caplog, monkeypatch, command: str
+    ):
+        planted = _plant_private_workspace(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        for name, value in _PORTABLE_PRIVATE_ENV.items():
+            monkeypatch.setenv(name, value)
+        seen_constants: list[bytes] = []
+
+        def fake_epoch_key(normalized_constant: bytes, epoch: int, **kwargs: object) -> bytes:
+            seen_constants.append(normalized_constant)
+            return _PORTABLE_EPOCH_KEY
+
+        monkeypatch.setattr(observatory, "derive_epoch_key", fake_epoch_key)
+        keys, expected_result = _PORTABLE_SESSION_INPUTS[command]
+        backend = FakeTerminalBackend(keys=keys)
+
+        with caplog.at_level(logging.DEBUG):
+            status = main([command], terminal=lambda: backend)
+
+        captured = capsys.readouterr()
+        leaked = captured.out + captured.err + backend.normal_screen + caplog.text
+        assert status == 0
+        assert seen_constants == [_PORTABLE_CONSTANT.encode("utf-8")]
+        assert expected_result in backend.screen
+        assert _PORTABLE_CONSTANT not in backend.screen + leaked
+        assert SENTINEL not in backend.screen + leaked
+        assert captured.out == ""
+        assert captured.err == ""
+        assert backend.normal_screen == ""
+        assert caplog.text == ""
+        assert _workspace_snapshot(tmp_path) == planted
+
+    def test_windows_backend_ignores_private_environment_and_files_and_logs_nothing(
+        self, tmp_path: Path, capsys, caplog, monkeypatch
+    ):
+        planted = _plant_private_workspace(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        for name, value in _PORTABLE_PRIVATE_ENV.items():
+            monkeypatch.setenv(name, value)
+        seen_constants: list[bytes] = []
+
+        def fake_epoch_key(normalized_constant: bytes, epoch: int, **kwargs: object) -> bytes:
+            seen_constants.append(normalized_constant)
+            return _PORTABLE_EPOCH_KEY
+
+        monkeypatch.setattr(observatory, "derive_epoch_key", fake_epoch_key)
+        console = FakeKernel32(typed=f"02\r2026\r{_PORTABLE_CONSTANT}\r24,9,9\r\r\r")
+
+        with caplog.at_level(logging.DEBUG):
+            status = main(["read"], terminal=lambda: WindowsTerminalBackend(console))
+
+        captured = capsys.readouterr()
+        alt_text = "".join(buffer.text for buffer in console.created_buffers)
+        leaked = captured.out + captured.err + console.original_buffer.text + caplog.text
+        assert status == 0
+        assert seen_constants == [_PORTABLE_CONSTANT.encode("utf-8")]
+        assert 'Epoch 2026    "cat"' in alt_text
+        assert _PORTABLE_CONSTANT not in alt_text + leaked
+        assert SENTINEL not in alt_text + leaked
+        assert captured.out == ""
+        assert captured.err == ""
+        assert console.original_buffer.text == ""
+        assert caplog.text == ""
+        assert console.shows_original_buffer
+        assert console.input_mode == DEFAULT_INPUT_MODE
+        assert _workspace_snapshot(tmp_path) == planted
