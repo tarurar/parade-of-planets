@@ -1,5 +1,7 @@
 """Constellation catalog — the registry of known celestial bodies."""
 
+from parade.errors import InvalidConstellationError
+
 CONSTELLATION_CATALOG = "abcdefghijklmnopqrstuvwxyz "
 
 _BODY_TO_INDEX = {body: i for i, body in enumerate(CONSTELLATION_CATALOG)}
@@ -22,4 +24,7 @@ def celestial_body_at(index: int) -> str:
 
 def validate_celestial_body(body: str) -> None:
     if body not in _BODY_TO_INDEX:
-        raise ValueError("Unknown celestial body. Use a lowercase letter from a to z or a space for a void.")
+        raise InvalidConstellationError(
+            "Unknown celestial body. Use a lowercase letter from a to z or a space for a void.",
+            reason="invalid_body",
+        )
