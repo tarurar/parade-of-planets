@@ -6,6 +6,7 @@ import sys
 
 import pytest
 
+from parade.cli import main
 from parade.errors import AlternateScreenRequiredError, HiddenInputRequiredError, ProtectionLostError
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal, WindowsTerminalBackend, system_terminal
 from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FOCUS_EVENT, ConsoleEvent, FakeKernel32, key_event
@@ -684,6 +685,52 @@ class TestWindowsReadKey:
 
         assert backend.read_key() == "EOF"
 
+    def test_delayed_surrogate_pair_joins_across_idle_polls(self):
+        console = FakeKernel32(events=[key_event("\ud83e")], wait_on_empty=True)
+        backend = _hidden_console(console)
+
+        first = backend.read_key(timeout=0.05)
+        second = backend.read_key(timeout=0.05)
+        console._events.append(key_event("\ude90"))
+        third = backend.read_key(timeout=0.05)
+
+        assert (first, second, third) == (None, None, "🪐")
+
+    def test_pending_high_surrogate_is_discarded_on_restore(self):
+        console = FakeKernel32(events=[key_event("\ud83e")], wait_on_empty=True)
+        backend = _hidden_console(console)
+
+        pending = backend.read_key(timeout=0.05)
+        backend.restore_input()
+        console._events.append(key_event("x"))
+        after = backend.read_key(timeout=0.05)
+
+        assert pending is None
+        assert after == "x"
+
+    def test_wait_failed_raises_without_consuming_input(self):
+        console = FakeKernel32(typed="secret", wait_fails=True)
+        backend = _hidden_console(console)
+
+        with pytest.raises(OSError):
+            backend.read_key(timeout=0.05)
+
+        assert console.unread == "secret"
+        assert console.units_read == 0
+
+    def test_wait_failed_reports_unexpected_failure_and_restores_console(self, capsys):
+        console = FakeKernel32(typed="secret", wait_fails=True)
+
+        status = main(["interpret"], terminal=lambda: WindowsTerminalBackend(console))
+
+        captured = capsys.readouterr()
+        assert status == 1
+        assert captured.out == ""
+        assert captured.err == "Unexpected failure. The observatory stopped.\n"
+        assert console.shows_original_buffer
+        assert console.input_mode == DEFAULT_INPUT_MODE
+        assert console.unread == ""
+
     def test_read_key_timeout_skips_non_key_events_and_returns_none(self):
         events = [ConsoleEvent(event_type=FOCUS_EVENT), key_event(virtual_key=0x28, key_down=False)]
         backend = _hidden_console(FakeKernel32(events=events, wait_on_empty=True))
@@ -892,6 +939,17 @@ class TestWindowsWrite:
         assert cursor_after_clear == (0, 0)
         assert console.shown_buffer.text == "Observation results"
         assert console.shown_buffer.cursor == (len("Observation results"), 0)
+
+    def test_screen_buffer_transcript_preserves_text_written_before_clear(self):
+        console = FakeKernel32()
+        backend = _hidden_console(console)
+
+        backend.write("before")
+        backend.clear_screen()
+        backend.write("after")
+
+        assert console.shown_buffer.text == "after"
+        assert console.shown_buffer.transcript == "beforeafter"
 
     def test_clearing_without_the_alternate_buffer_is_refused(self):
         console = FakeKernel32()

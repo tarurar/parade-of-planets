@@ -526,6 +526,43 @@ class TestReadKey:
         assert first is None
         assert second == "é"
 
+    def test_escape_bytes_arriving_80ms_apart_respect_poll_timeout(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+
+            def type_slow_arrow() -> None:
+                device.type(b"\x1b")
+                time.sleep(0.08)
+                device.type(b"[")
+                time.sleep(0.08)
+                device.type(b"A")
+
+            typer = threading.Thread(target=type_slow_arrow, daemon=True)
+            typer.start()
+            started = time.monotonic()
+            first = backend.read_key(timeout=0.05)
+            first_elapsed = time.monotonic() - started
+            second_started = time.monotonic()
+            second = backend.read_key(timeout=0.05)
+            second_elapsed = time.monotonic() - second_started
+            typer.join()
+
+        assert first is None
+        assert first_elapsed < 0.08
+        assert second_elapsed < 0.08
+        assert second == "UNKNOWN"
+
+    def test_escape_sequence_longer_than_32_bytes_finalizes_and_keeps_trailing_bytes(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            device.type(b"\x1b[" + b"1" * 30 + b"x")
+
+            first = backend.read_key(timeout=0.05)
+            second = backend.read_key(timeout=0.05)
+
+        assert first == "UNKNOWN"
+        assert second == "x"
+
     def test_eof_mid_utf8_returns_invalid_input(self):
         input_read, input_write = os.pipe()
         os.write(input_write, b"\xc3")
@@ -649,6 +686,13 @@ def _turn_on(fd: int, flag: int) -> None:
     """Change a local mode flag from outside the observatory, as ``stty`` in another shell would."""
     settings = termios.tcgetattr(fd)
     settings[3] |= flag
+    termios.tcsetattr(fd, termios.TCSANOW, settings)
+
+
+def _turn_on_iflag(fd: int, flag: int) -> None:
+    """Enable an input mode flag on the PTY before starting, as an observer's shell might."""
+    settings = termios.tcgetattr(fd)
+    settings[0] |= flag
     termios.tcsetattr(fd, termios.TCSANOW, settings)
 
 
@@ -913,25 +957,126 @@ class TestProtectedEntryDuringTheObservation:
         assert terminal.alternate_screen == "Gravitational constant: \n"
         assert terminal.normal_screen == PROMPT
 
-    @pytest.mark.parametrize("hidden", [True, False], ids=["hidden", "visible"])
-    def test_malformed_utf8_stops_entry_without_echoing_and_flushes_trailing_bytes(self, hidden):
+    @pytest.mark.parametrize(
+        ("read_line", "prompt", "expected_screen"),
+        [
+            pytest.param(
+                ProtectedTerminal.read_hidden_line,
+                "Gravitational constant: ",
+                "Gravitational constant: ",
+                id="hidden",
+            ),
+            pytest.param(
+                ProtectedTerminal.read_visible_line,
+                "Epoch: ",
+                "Epoch: ca",
+                id="visible",
+            ),
+        ],
+    )
+    def test_malformed_utf8_stops_entry_without_echoing_and_flushes_trailing_bytes(
+        self, read_line, prompt, expected_screen
+    ):
         terminal = VirtualTerminal("supported", normal_screen=PROMPT)
 
         with TerminalDevice(terminal) as device:
             backend = _backend(device)
             with pytest.raises(InvalidTerminalInputError) as raised, ProtectedTerminal(backend) as protected:
                 device.type(b"ca\xfft\r")
-                if hidden:
-                    protected.read_hidden_line("Gravitational constant: ")
-                else:
-                    protected.read_visible_line("Epoch: ")
+                read_line(protected, prompt)
             unread = device.read_input(0.2)
 
         assert str(raised.value) == INVALID_INPUT_MESSAGE
         assert unread == b""
-        expected = "Gravitational constant: " if hidden else "Epoch: ca"
-        assert terminal.alternate_screen == expected
+        assert terminal.alternate_screen == expected_screen
         assert terminal.normal_screen == PROMPT
+
+    def test_istrip_is_cleared_during_entry_and_restored_afterward(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            _turn_on_iflag(device.fd, termios.ISTRIP)
+            with ProtectedTerminal(_backend(device)) as protected:
+                device.type("café under stars\r")
+                entry = protected.read_hidden_line("Gravitational constant: ")
+            iflag = termios.tcgetattr(device.fd)[0]
+
+        assert entry == "café under stars"
+        assert iflag & termios.ISTRIP
+
+    @pytest.mark.skipif(not hasattr(termios, "IUCLC"), reason="IUCLC is not defined on this platform")
+    def test_iuclc_is_cleared_during_entry_and_restored_afterward(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            _turn_on_iflag(device.fd, termios.IUCLC)
+            with ProtectedTerminal(_backend(device)) as protected:
+                device.type("Cafe Under Stars\r")
+                entry = protected.read_hidden_line("Gravitational constant: ")
+            iflag = termios.tcgetattr(device.fd)[0]
+
+        assert entry == "Cafe Under Stars"
+        assert iflag & termios.IUCLC
+
+    def test_igncr_is_cleared_during_entry_and_restored_afterward(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            _turn_on_iflag(device.fd, termios.IGNCR)
+            with ProtectedTerminal(_backend(device)) as protected:
+                device.type("02\rx\n")
+                entry = protected.read_visible_line("Orbital model: ")
+            iflag = termios.tcgetattr(device.fd)[0]
+
+        assert entry == "02"
+        assert iflag & termios.IGNCR
+
+    def test_ixon_ctrl_s_does_not_freeze_protection_checks_and_is_restored_afterward(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            _turn_on_iflag(device.fd, termios.IXON)
+            with ProtectedTerminal(_backend(device)) as protected:
+
+                def drop_echo_later() -> None:
+                    time.sleep(0.2)
+                    _turn_on(device.fd, termios.ECHO)
+
+                device.type_when_shown("Gravitational constant: ", "\x13")
+                dropper = threading.Thread(target=drop_echo_later, daemon=True)
+                dropper.start()
+                started = time.monotonic()
+                with pytest.raises(ProtectionLostError) as raised:
+                    protected.read_hidden_line("Gravitational constant: ")
+                elapsed = time.monotonic() - started
+                dropper.join()
+            iflag = termios.tcgetattr(device.fd)[0]
+
+        assert str(raised.value) == HIDDEN_INPUT_LOST
+        assert elapsed < 1.0
+        assert iflag & termios.IXON
+
+    def test_reply_settings_clear_iflag_hazards_during_decrqm_and_restore_them(self, monkeypatch):
+        hazards = termios.ISTRIP | termios.IGNCR | termios.IXON
+        real_write = os.write
+        observed: list[int] = []
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            _turn_on_iflag(device.fd, hazards)
+
+            def capture_iflag(fd: int, data: bytes) -> int:
+                if fd == device.fd and data == b"\x1b[?1049$p":
+                    observed.append(termios.tcgetattr(device.fd)[0] & hazards)
+                return real_write(fd, data)
+
+            monkeypatch.setattr(os, "write", capture_iflag)
+            confirmed = _backend(device).enter_alternate_screen()
+            after = termios.tcgetattr(device.fd)[0] & hazards
+
+        assert confirmed
+        assert observed == [0]
+        assert after == hazards
 
     def test_restore_input_clears_python_buffers_even_without_hiding(self):
         with TerminalDevice(VirtualTerminal("supported")) as device:
@@ -939,12 +1084,16 @@ class TestProtectedEntryDuringTheObservation:
             backend._unread = b"x"
             backend._typed_ahead = b"secret"
             backend._utf8_pending = b"\xc3"
+            backend._escape_pending = b"\x1b["
+            backend._escape_started = time.monotonic()
 
             backend.restore_input()
 
             assert backend._unread is None
             assert backend._typed_ahead == b""
             assert backend._utf8_pending == b""
+            assert backend._escape_pending == b""
+            assert backend._escape_started is None
 
     def test_failed_tcsetattr_on_restore_still_flushes_and_propagates(self, monkeypatch):
         flushed: list[int] = []

@@ -19,7 +19,8 @@ import sys
 import textwrap
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from types import FrameType
+from types import FrameType, TracebackType
+from typing import Any, Self
 
 from parade.errors import ParadeError
 from parade.session import run_chart, run_interpret, run_observe, run_read
@@ -29,7 +30,7 @@ _LAUNCH_FAILED = 2
 _OBSERVATION_FAILED = 1
 _OBSERVATION_CANCELLED = 130
 _TERMINATION_SIGNALS: tuple[int, ...] = tuple(
-    sig for name in ("SIGTERM", "SIGHUP") if (sig := getattr(signal, name, None)) is not None
+    sig for name in ("SIGTERM", "SIGHUP", "SIGQUIT") if (sig := getattr(signal, name, None)) is not None
 )
 
 _NO_COMMAND = "Choose an observation command. Run 'parade --help' to see them."
@@ -122,7 +123,10 @@ def _launch(arguments: list[str], terminal: Callable[[], TerminalBackend]) -> in
         case ["-h" | "--help"]:
             return _show(_overview())
         case [name] if name in _COMMANDS:
-            with _stop_on_termination_request(), ProtectedTerminal(terminal()) as protected:
+            with (
+                _TerminationGuard() as termination,
+                ProtectedTerminal(terminal(), cleanup_guard=termination.defer) as protected,
+            ):
                 _COMMANDS[name].run(protected)
             return 0
         case [name, "-h" | "--help"] if name in _COMMANDS:
@@ -133,24 +137,48 @@ def _launch(arguments: list[str], terminal: Callable[[], TerminalBackend]) -> in
             return _report(_UNKNOWN_COMMAND, _LAUNCH_FAILED)
 
 
-@contextlib.contextmanager
-def _stop_on_termination_request() -> Iterator[None]:
-    """Turn a termination request into an exception, so the protected session restores the terminal on its way out.
+class _TerminationGuard:
+    """Turn a termination request into an exception, deferring it while the terminal is restored.
 
     The handler in place before stays out of the session and returns afterwards.
     """
-    previous = {sig: signal.signal(sig, _request_termination) for sig in _TERMINATION_SIGNALS}
-    try:
-        yield
-    finally:
-        for sig, handler in previous.items():
+
+    def __init__(self) -> None:
+        self._previous: dict[int, Any] = {}
+        self._deferred = False
+        self._pending_signum: int | None = None
+
+    def __enter__(self) -> Self:
+        self._previous = {sig: signal.signal(sig, self._handle) for sig in _TERMINATION_SIGNALS}
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        for sig, handler in self._previous.items():
             signal.signal(sig, signal.SIG_DFL if handler is None else handler)
 
+    @contextlib.contextmanager
+    def defer(self) -> Iterator[None]:
+        self._deferred = True
+        try:
+            yield
+        finally:
+            self._deferred = False
+            pending, self._pending_signum = self._pending_signum, None
+        if pending is not None:
+            raise _TerminationRequested(pending)
 
-def _request_termination(signum: int, frame: FrameType | None) -> None:
-    for sig in _TERMINATION_SIGNALS:
-        signal.signal(sig, signal.SIG_IGN)  # A repeated request must not interrupt the restoration.
-    raise _TerminationRequested(signum)
+    def _handle(self, signum: int, frame: FrameType | None) -> None:
+        for sig in _TERMINATION_SIGNALS:
+            signal.signal(sig, signal.SIG_IGN)  # A repeated request must not interrupt the restoration.
+        if self._deferred:
+            self._pending_signum = signum
+            return
+        raise _TerminationRequested(signum)
 
 
 def _overview() -> str:

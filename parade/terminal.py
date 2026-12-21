@@ -25,10 +25,11 @@ import sys
 import time
 import unicodedata
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from ctypes import wintypes
+from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Protocol, Self, cast
+from typing import Any, Literal, Protocol, Self, cast
 
 from parade.errors import (
     AlternateScreenRequiredError,
@@ -53,6 +54,7 @@ _ALTERNATE_SCREEN_ACTIVE = frozenset({1, 3})  # DECRPM: set, permanently set
 _REPLY_TIMEOUT = 1.0  # seconds; leaves room for a remote session's round trip
 _READ_SIZE = 256
 _KEY_TIMEOUT = 0.1  # seconds; the bytes of a single key arrive together
+_MAX_ESCAPE_LENGTH = 32
 _INPUT_POLL_INTERVAL = 0.05  # seconds; detects hidden-input loss promptly while idle
 _SCREEN_CHECK_INTERVAL = 0.15  # seconds; detects alternate-screen loss promptly while idle
 _CLEAR_SCREEN = b"\x1b[2J\x1b[H"
@@ -207,11 +209,13 @@ class ProtectedTerminal:
         *,
         poll_interval: float = _INPUT_POLL_INTERVAL,
         screen_check_interval: float = _SCREEN_CHECK_INTERVAL,
+        cleanup_guard: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
     ) -> None:
         self._backend = backend
         self._active = False
         self._poll_interval = poll_interval
         self._screen_check_every = max(1, math.ceil(screen_check_interval / max(poll_interval, 1e-9)))
+        self._cleanup_guard = cleanup_guard
 
     def __enter__(self) -> Self:
         try:
@@ -273,49 +277,28 @@ class ProtectedTerminal:
     def show_scrollable_results(self, title: str, rows: Sequence[str], footer: str = "Press Enter to exit") -> None:
         """Show results within the active alternate screen until the observer presses Enter."""
         self.verify_protections()
-        size = self.terminal_size()
-        if _single_screen_lines(title, rows, footer, size[0]) <= size[1]:
-            self.clear_screen()
-            body = "".join(f"{row}\n" for row in rows)
-            self.write(f"{title}\n\n{body}\n")
-            self.wait_for_enter(footer)
-            return
-        heights = [_wrapped_lines(row, size[0]) for row in rows]
-        max_offset = _max_scroll_offset(heights, title, footer, *size)
-        offset = 0
-        page_rows, separator = _visible_row_count(heights, offset, title, footer, *size)
-        self._render_results_page(title, rows, offset, page_rows, separator, footer)
+        viewport = _ResultsViewport(title, footer, *self.terminal_size())
+        state = _ResultsState.build(rows, viewport)
+        self._render_results(rows, viewport, state)
         while (key := self._read_key()) != ENTER:
             next_size = self.terminal_size()
-            resized = next_size != size
+            resized = next_size != (viewport.cols, viewport.rows)
             if resized:
-                size = next_size
-                heights = [_wrapped_lines(row, size[0]) for row in rows]
-                max_offset = _max_scroll_offset(heights, title, footer, *size)
-                offset = min(offset, max_offset)
-                page_rows, separator = _visible_row_count(heights, offset, title, footer, *size)
-            next_offset = _scroll_offset(key, offset, page_rows, max_offset, heights, title, footer, *size)
-            if resized or next_offset != offset:
-                offset = next_offset
-                page_rows, separator = _visible_row_count(heights, offset, title, footer, *size)
-                self._render_results_page(title, rows, offset, page_rows, separator, footer)
+                viewport = _ResultsViewport(title, footer, *next_size)
+                state = _ResultsState.build(rows, viewport, offset=state.offset)
+            next_state = state.handle_key(key, viewport)
+            if resized or next_state.offset != state.offset:
+                state = next_state
+                self._render_results(rows, viewport, state)
 
-    def _render_results_page(
-        self,
-        title: str,
-        rows: Sequence[str],
-        offset: int,
-        viewport_rows: int,
-        separator: str,
-        footer: str,
-    ) -> None:
-        page = rows[offset : offset + viewport_rows]
-        start = offset + 1 if page else 0
-        end = offset + len(page)
-        status = _status_text(start, end, len(rows))
-        body = "".join(f"{row}\n" for row in page)
+    def _render_results(self, rows: Sequence[str], viewport: _ResultsViewport, state: _ResultsState) -> None:
         self.clear_screen()
-        self.write(f"{title}\n\n{body}{separator}{status}\n{footer}")
+        if state.single_screen:
+            body = "".join(f"{row}\n" for row in rows)
+            self.write(f"{viewport.title}\n\n{body}\n{viewport.footer}")
+            return
+        page = rows[state.offset : state.offset + state.page_rows]
+        self.write(_format_page(viewport, page, state.offset, len(rows), state.chrome))
 
     def verify_protections(self) -> None:
         """Stop the session for good unless the alternate screen and hidden input both still hold."""
@@ -385,10 +368,67 @@ class ProtectedTerminal:
             raise HiddenInputRequiredError
 
     def _release(self) -> None:
-        try:
-            self._backend.restore_input()
-        finally:
-            self._backend.leave_alternate_screen()
+        with self._cleanup_guard():
+            try:
+                self._backend.restore_input()
+            finally:
+                self._backend.leave_alternate_screen()
+
+
+@dataclass(frozen=True)
+class _ResultsViewport:
+    title: str
+    footer: str
+    cols: int
+    rows: int
+
+
+@dataclass(frozen=True)
+class _PageChrome:
+    show_title: bool
+    title_gap: str
+    body_gap: str
+    status_kind: Literal["full", "compact", "none"]
+
+
+_CHROME_OPTIONS = (
+    _PageChrome(show_title=True, title_gap="\n", body_gap="\n", status_kind="full"),
+    _PageChrome(show_title=True, title_gap="\n", body_gap="", status_kind="full"),
+    _PageChrome(show_title=True, title_gap="", body_gap="", status_kind="full"),
+    _PageChrome(show_title=True, title_gap="\n", body_gap="", status_kind="compact"),
+    _PageChrome(show_title=True, title_gap="", body_gap="", status_kind="compact"),
+    _PageChrome(show_title=False, title_gap="", body_gap="", status_kind="compact"),
+    _PageChrome(show_title=False, title_gap="", body_gap="", status_kind="none"),
+)
+
+
+@dataclass(frozen=True)
+class _ResultsState:
+    single_screen: bool
+    heights: tuple[int, ...]
+    offset: int
+    page_rows: int
+    max_offset: int
+    chrome: _PageChrome
+
+    @classmethod
+    def build(cls, rows: Sequence[str], viewport: _ResultsViewport, *, offset: int = 0) -> Self:
+        if _single_screen_lines(viewport, rows) <= viewport.rows:
+            return cls(True, (), 0, len(rows), 0, _CHROME_OPTIONS[0])
+        heights = tuple(_wrapped_lines(row, viewport.cols) for row in rows)
+        max_offset = _max_scroll_offset(heights, viewport)
+        clamped = min(max(0, offset), max_offset)
+        page_rows, chrome = _visible_page(heights, clamped, viewport)
+        return cls(False, heights, clamped, page_rows, max_offset, chrome)
+
+    def handle_key(self, key: str, viewport: _ResultsViewport) -> Self:
+        if self.single_screen:
+            return self
+        next_offset = _scroll_offset(key, self.offset, self.page_rows, self.max_offset, self.heights, viewport)
+        if next_offset == self.offset:
+            return self
+        page_rows, chrome = _visible_page(self.heights, next_offset, viewport)
+        return type(self)(False, self.heights, next_offset, page_rows, self.max_offset, chrome)
 
 
 def _wrapped_lines(text: str, screen_cols: int) -> int:
@@ -396,82 +436,87 @@ def _wrapped_lines(text: str, screen_cols: int) -> int:
     return sum(max(1, (len(line) + width - 1) // width) for line in text.split("\n"))
 
 
-def _status_text(start: int, end: int, total: int) -> str:
-    return f"Showing {start}-{end} of {total} (Up/Down/PgUp/PgDn/j/k to scroll)"
+def _status_text(start: int, end: int, total: int, kind: Literal["full", "compact", "none"]) -> str:
+    if kind == "full":
+        return f"Showing {start}-{end} of {total} (Up/Down/PgUp/PgDn/j/k to scroll)"
+    if kind == "compact":
+        return f"{start}-{end}/{total}"
+    return ""
 
 
-def _single_screen_lines(title: str, rows: Sequence[str], footer: str, screen_cols: int) -> int:
-    body = sum(_wrapped_lines(row, screen_cols) for row in rows)
-    return _wrapped_lines(title, screen_cols) + 2 + body + _wrapped_lines(footer, screen_cols)
-
-
-def _chrome_lines(title: str, status: str, footer: str, screen_cols: int) -> int:
-    return (
-        _wrapped_lines(title, screen_cols)
-        + 1
-        + _wrapped_lines(status, screen_cols)
-        + _wrapped_lines(footer, screen_cols)
-    )
-
-
-def _visible_row_count(
-    heights: Sequence[int],
+def _format_page(
+    viewport: _ResultsViewport,
+    page: Sequence[str],
     offset: int,
-    title: str,
-    footer: str,
-    screen_cols: int,
-    screen_rows: int,
-) -> tuple[int, str]:
+    total: int,
+    chrome: _PageChrome,
+) -> str:
+    start = offset + 1 if page else 0
+    end = offset + len(page)
+    header = f"{viewport.title}\n{chrome.title_gap}" if chrome.show_title else ""
+    body = "".join(f"{row}\n" for row in page)
+    status = _status_text(start, end, total, chrome.status_kind)
+    status_block = f"{chrome.body_gap}{status}\n" if status else ""
+    return f"{header}{body}{status_block}{viewport.footer}"
+
+
+def _single_screen_lines(viewport: _ResultsViewport, rows: Sequence[str]) -> int:
+    body = sum(_wrapped_lines(row, viewport.cols) for row in rows)
+    return _wrapped_lines(viewport.title, viewport.cols) + 2 + body + _wrapped_lines(viewport.footer, viewport.cols)
+
+
+def _chrome_lines(chrome: _PageChrome, viewport: _ResultsViewport, start: int, end: int, total: int) -> int:
+    title_lines = (
+        _wrapped_lines(viewport.title, viewport.cols) + (1 if chrome.title_gap else 0) if chrome.show_title else 0
+    )
+    status = _status_text(start, end, total, chrome.status_kind)
+    status_lines = (1 if chrome.body_gap else 0) + _wrapped_lines(status, viewport.cols) if status else 0
+    return title_lines + status_lines + _wrapped_lines(viewport.footer, viewport.cols)
+
+
+def _visible_page(heights: Sequence[int], offset: int, viewport: _ResultsViewport) -> tuple[int, _PageChrome]:
     total = len(heights)
     if offset >= total:
-        return 0, ""
-    first_chrome = _chrome_lines(title, _status_text(offset + 1, offset + 1, total), footer, screen_cols)
-    separator = "\n" if heights[offset] + first_chrome + 1 <= screen_rows else ""
-    budget = screen_rows - (1 if separator else 0)
-    used = heights[offset]
+        return 0, _CHROME_OPTIONS[0]
+    first_height = heights[offset]
+    chrome = next(
+        (
+            option
+            for option in _CHROME_OPTIONS
+            if first_height + _chrome_lines(option, viewport, offset + 1, offset + 1, total) <= viewport.rows
+        ),
+        _CHROME_OPTIONS[-1],
+    )
+    used = first_height
     count = 1
     while offset + count < total:
         candidate = used + heights[offset + count]
-        status = _status_text(offset + 1, offset + count + 1, total)
-        if candidate + _chrome_lines(title, status, footer, screen_cols) > budget:
+        if candidate + _chrome_lines(chrome, viewport, offset + 1, offset + count + 1, total) > viewport.rows:
             break
         used = candidate
         count += 1
-    return count, separator
+    return count, chrome
 
 
-def _max_scroll_offset(
-    heights: Sequence[int],
-    title: str,
-    footer: str,
-    screen_cols: int,
-    screen_rows: int,
-) -> int:
+def _max_scroll_offset(heights: Sequence[int], viewport: _ResultsViewport) -> int:
     total = len(heights)
     if total == 0:
         return 0
     max_offset = total - 1
     for candidate in range(total - 1, -1, -1):
-        count, _ = _visible_row_count(heights, candidate, title, footer, screen_cols, screen_rows)
+        count, _ = _visible_page(heights, candidate, viewport)
         if candidate + count < total:
             break
         max_offset = candidate
     return max_offset
 
 
-def _page_up_offset(
-    heights: Sequence[int],
-    offset: int,
-    title: str,
-    footer: str,
-    screen_cols: int,
-    screen_rows: int,
-) -> int:
+def _page_up_offset(heights: Sequence[int], offset: int, viewport: _ResultsViewport) -> int:
     if offset <= 0:
         return 0
     target = offset - 1
     for candidate in range(offset - 1, -1, -1):
-        count, _ = _visible_row_count(heights, candidate, title, footer, screen_cols, screen_rows)
+        count, _ = _visible_page(heights, candidate, viewport)
         if candidate + count < offset:
             break
         target = candidate
@@ -484,10 +529,7 @@ def _scroll_offset(
     page_rows: int,
     max_offset: int,
     heights: Sequence[int],
-    title: str,
-    footer: str,
-    screen_cols: int,
-    screen_rows: int,
+    viewport: _ResultsViewport,
 ) -> int:
     """Return the clamped row offset after handling a scrolling key."""
     if key in (DOWN, "j"):
@@ -497,7 +539,7 @@ def _scroll_offset(
     if key in (PAGE_DOWN, " "):
         return min(max_offset, offset + max(1, page_rows))
     if key == PAGE_UP:
-        return _page_up_offset(heights, offset, title, footer, screen_cols, screen_rows)
+        return _page_up_offset(heights, offset, viewport)
     if key == HOME:
         return 0
     if key == END:
@@ -553,6 +595,8 @@ class PosixTerminalBackend:
         self._unread: bytes | None = None
         self._typed_ahead = b""
         self._utf8_pending = b""
+        self._escape_pending = b""
+        self._escape_started: float | None = None
 
     def enter_alternate_screen(self) -> bool:
         if not (os.isatty(self._input_fd) and os.isatty(self._output_fd)):
@@ -598,6 +642,8 @@ class PosixTerminalBackend:
         self._unread = None
         self._typed_ahead = b""
         self._utf8_pending = b""
+        self._escape_pending = b""
+        self._escape_started = None
         if self._original_input is None:
             return
         original, self._original_input = self._original_input, None
@@ -618,13 +664,17 @@ class PosixTerminalBackend:
         deadline = None if timeout is None else time.monotonic() + timeout
         if self._utf8_pending:
             return self._continue_utf8(deadline)
+        if self._escape_pending:
+            return self._continue_escape(deadline)
         byte = self._read_byte(_remaining(deadline))
         if byte is None:
             return None
         if not byte:
             return EOF
         if byte == b"\x1b":
-            return self._escape_key()
+            self._escape_pending = byte
+            self._escape_started = time.monotonic()
+            return self._continue_escape(deadline)
         if byte[0] >= 0x80:
             self._utf8_pending = byte
             return self._continue_utf8(deadline)
@@ -644,19 +694,38 @@ class PosixTerminalBackend:
             return _CONVENTIONAL_SIZE
         return size.columns, size.lines
 
-    def _escape_key(self) -> str:
-        """Read a whole CSI or SS3 sequence, so no part of an unfamiliar key becomes text."""
-        introducer = self._read_byte(_KEY_TIMEOUT)
-        if introducer not in (b"[", b"O"):
-            self._keep(introducer)
+    def _continue_escape(self, deadline: float | None) -> str | None:
+        """Buffer an incomplete CSI or SS3 sequence across polls without exceeding either deadline."""
+        assert self._escape_started is not None
+        escape_deadline = self._escape_started + _KEY_TIMEOUT
+        wait_deadline = escape_deadline if deadline is None else min(deadline, escape_deadline)
+        while True:
+            byte = self._read_byte(_remaining(wait_deadline))
+            if byte is None:
+                if time.monotonic() >= escape_deadline:
+                    return self._finish_escape()
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
+                continue
+            if len(self._escape_pending) == 1:
+                if byte not in (b"[", b"O"):
+                    self._keep(byte)
+                    return self._finish_escape()
+                self._escape_pending += byte
+                continue
+            if not byte or not 0x20 <= byte[0] <= 0x7E:
+                self._keep(byte)
+                return self._finish_escape()
+            self._escape_pending += byte
+            if byte[0] >= 0x40 or len(self._escape_pending) >= _MAX_ESCAPE_LENGTH:
+                return self._finish_escape()
+
+    def _finish_escape(self) -> str:
+        sequence, self._escape_pending = self._escape_pending[1:], b""
+        self._escape_started = None
+        if not sequence:
             return ESCAPE
-        sequence = introducer
-        while (byte := self._read_byte(_KEY_TIMEOUT)) and 0x20 <= byte[0] <= 0x7E:
-            sequence += byte
-            if byte[0] >= 0x40:
-                return _ESCAPE_SEQUENCES.get(sequence, UNKNOWN)
-        self._keep(byte)
-        return UNKNOWN
+        return _ESCAPE_SEQUENCES.get(sequence, UNKNOWN)
 
     def _continue_utf8(self, deadline: float | None) -> str | None:
         """Buffer valid UTF-8 prefixes across polls and reject malformed or truncated sequences."""
@@ -735,21 +804,23 @@ class PosixTerminalBackend:
 
 
 def _reply_settings(settings: list[Any]) -> list[Any]:
-    """Let the reply through byte by byte without echoing it onto the screen."""
+    """Let the reply through byte by byte without echoing it onto the screen or pausing output."""
     iflag, oflag, cflag, lflag, ispeed, ospeed, cc = settings
     cc = list(cc)
     cc[termios.VMIN] = 0
     cc[termios.VTIME] = 0
-    return [iflag, oflag, cflag, lflag & ~(termios.ICANON | termios.ECHO), ispeed, ospeed, cc]
+    clean_iflag = iflag & ~(termios.ISTRIP | termios.IGNCR | termios.IXON)
+    return [clean_iflag, oflag, cflag, lflag & ~(termios.ICANON | termios.ECHO), ispeed, ospeed, cc]
 
 
 def _hidden_settings(settings: list[Any]) -> list[Any]:
-    """Keep typing, newlines included, off the screen and pass on each key as it is typed. Ctrl-C keeps working."""
+    """Keep typing, newlines included, off the screen and pass on each key unchanged. Ctrl-C keeps working."""
     iflag, oflag, cflag, lflag, ispeed, ospeed, cc = settings
     cc = list(cc)
     cc[termios.VMIN] = 1
     cc[termios.VTIME] = 0
-    return [iflag, oflag, cflag, lflag & ~(_echo_flags() | termios.ICANON), ispeed, ospeed, cc]
+    clean_iflag = iflag & ~(termios.ISTRIP | int(getattr(termios, "IUCLC", 0)) | termios.IGNCR | termios.IXON)
+    return [clean_iflag, oflag, cflag, lflag & ~(_echo_flags() | termios.ICANON), ispeed, ospeed, cc]
 
 
 def _echo_off(settings: list[Any]) -> bool:
@@ -910,6 +981,7 @@ class WindowsTerminalBackend:
         self._input: Handle = None
         self._original_input_mode: int | None = None
         self._pending: deque[str] = deque()
+        self._pending_high_surrogate: str | None = None
 
     def enter_alternate_screen(self) -> bool:
         original = self._kernel32.GetStdHandle(_STD_OUTPUT_HANDLE)
@@ -951,6 +1023,7 @@ class WindowsTerminalBackend:
 
     def restore_input(self) -> None:
         self._pending.clear()
+        self._pending_high_surrogate = None
         if self._original_input_mode is None:
             return
         mode, self._original_input_mode = self._original_input_mode, None
@@ -964,7 +1037,10 @@ class WindowsTerminalBackend:
         self._original_input_mode = None
 
     def read_key(self, timeout: float | None = None) -> str | None:
-        event = self._read_event(timeout)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        if self._pending_high_surrogate is not None:
+            return self._finish_surrogate(deadline)
+        event = self._read_event(deadline)
         if event is _TIMED_OUT:
             return None
         if event is None:
@@ -973,7 +1049,8 @@ class WindowsTerminalBackend:
         if len(event) > 1:
             return event
         if _HIGH_SURROGATES[0] <= event <= _HIGH_SURROGATES[1]:
-            event = self._join_surrogates(event)
+            self._pending_high_surrogate = event
+            return self._finish_surrogate(deadline)
         return _CONSOLE_KEYS.get(event, event)
 
     def write(self, text: str) -> None:
@@ -1013,11 +1090,10 @@ class WindowsTerminalBackend:
             raise RuntimeError("The alternate screen buffer is not active.")
         return self._alternate
 
-    def _read_event(self, timeout: float | None = None) -> str | object | None:
+    def _read_event(self, deadline: float | None = None) -> str | object | None:
         """The next key name or UTF-16 code unit, ``_TIMED_OUT`` on timeout, or None at the end of input."""
         if self._pending:
             return self._pending.popleft()
-        deadline = None if timeout is None else time.monotonic() + timeout
         record = InputRecord()
         while True:
             if not self._wait_for_input(deadline):
@@ -1034,7 +1110,12 @@ class WindowsTerminalBackend:
         if deadline is None:
             return True
         timeout_ms = math.ceil(max(0.0, deadline - time.monotonic()) * 1000)
-        return self._kernel32.WaitForSingleObject(self._input, timeout_ms) != _WAIT_TIMEOUT
+        result = self._kernel32.WaitForSingleObject(self._input, timeout_ms)
+        if result == _WAIT_OBJECT_0:
+            return True
+        if result == _WAIT_TIMEOUT:
+            return False
+        raise OSError("The console could not wait for input.")
 
     def _read_one_record(self, record: InputRecord) -> bool:
         count = wintypes.DWORD()
@@ -1058,8 +1139,12 @@ class WindowsTerminalBackend:
             self._pending.extend([event] * (repeats - 1))
         return event
 
-    def _join_surrogates(self, high: str) -> str:
-        low = self._read_event(_KEY_TIMEOUT)
+    def _finish_surrogate(self, deadline: float | None) -> str | None:
+        assert self._pending_high_surrogate is not None
+        low = self._read_event(deadline)
+        if low is _TIMED_OUT:
+            return None
+        high, self._pending_high_surrogate = self._pending_high_surrogate, None
         if isinstance(low, str) and len(low) == 1 and _LOW_SURROGATES[0] <= low <= _LOW_SURROGATES[1]:
             return (high + low).encode("utf-16-le", "surrogatepass").decode("utf-16-le")
         if isinstance(low, str):
