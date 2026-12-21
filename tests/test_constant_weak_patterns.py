@@ -149,25 +149,31 @@ MONTH_ROW = re.compile(r"(\w+) +\d+")
 
 class TestVoidsAfterARefusedConstant:
     def test_single_void_is_charted(self, capsys, epoch_calculations):
-        keys = keystrokes("02", "2026", " " * 16, CAFE_COMPOSED, CAFE_COMPOSED, " ") + DISMISS
+        keys = keystrokes("02", "2026", " " * 16, CAFE_COMPOSED, CAFE_COMPOSED, " ", "")
 
         session = _session(capsys, "chart", keys)
 
         assert session.status == 0
-        assert session.screen == CHART_OPENING + CONSTELLATION_PROMPT + _results(
-            "Epoch 2026    Orbital model 02", "January      1"
+        assert session.screen == (
+            CHART_OPENING
+            + CONSTELLATION_PROMPT
+            + "Epoch 2026    Orbital model 02\nJanuary      1\nConstellation for epoch 2027: \n"
         )
         assert epoch_calculations == [(CAFE_BYTES, 2026)]
 
     def test_constellation_of_voids_is_charted_one_month_per_void(self, capsys, epoch_calculations):
-        keys = keystrokes("02", "2026", " " * 16, CAFE_COMPOSED, CAFE_COMPOSED, "   ") + DISMISS
+        keys = keystrokes("02", "2026", " " * 16, CAFE_COMPOSED, CAFE_COMPOSED, "   ", "")
 
         session = _session(capsys, "chart", keys)
 
         assert session.status == 0
-        assert session.screen.startswith(CHART_OPENING + CONSTELLATION_PROMPT + "Observation results\n")
+        assert session.screen.startswith(CHART_OPENING + CONSTELLATION_PROMPT + "Epoch 2026    Orbital model 02\n")
         assert CONSTELLATION_CORRECTION not in session.screen
-        rows = session.screen.split("Epoch 2026    Orbital model 02\n")[1].split("\n\n")[0].splitlines()
+        rows = (
+            session.screen.split("Epoch 2026    Orbital model 02\n")[1]
+            .split("\nConstellation for epoch 2027: \n")[0]
+            .splitlines()
+        )
         assert [MONTH_ROW.fullmatch(row).group(1) for row in rows] == ["January", "February", "March"]
         assert rows[0] == "January      1"
         assert epoch_calculations == [(CAFE_BYTES, 2026)]

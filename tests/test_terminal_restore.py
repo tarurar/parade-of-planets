@@ -60,24 +60,24 @@ BREAK = "BREAK"
 ENTRIES = {
     "observe": ["02", "2026", "1", CONSTANT, CONSTANT, "c"],
     "interpret": ["02", "2026", "3", CONSTANT, "9"],
-    "chart": ["02", "2026", CONSTANT, CONSTANT, "cat"],
+    "chart": ["02", "2026", CONSTANT, CONSTANT, "cat", ""],
     "read": ["02", "2026", CONSTANT, "24,9,9", ""],
 }
 COMMANDS = list(ENTRIES)
 
 # "uat" at the epoch and constant of the reference chart "cat": u is January 31 in the reference observations.
-LATER_CHART = ["02", "2026", CONSTANT, CONSTANT, "uat"]
+LATER_CHART = ["02", "2026", CONSTANT, CONSTANT, "uat", ""]
 LATER_CHART_SCREEN = (
     EPOCH_REMINDER + "Orbital model: 02\n"
     "Epoch: 2026\n"
     "Gravitational constant: \n"
     "Confirm gravitational constant: \n"
     "Constellation for epoch 2026: \n"
-    "Observation results\n\n"
     "Epoch 2026    Orbital model 02\n"
     "January     31\n"
     "February     9\n"
-    "March        9\n" + RESULTS_FOOTER
+    "March        9\n"
+    "Constellation for epoch 2027: \n"
 )
 
 MODULE_PARADE = [sys.executable, "-m", "parade"]
@@ -159,7 +159,7 @@ def _typing_the_constant(entries: list[str]) -> list[str]:
 
 def _reading_shown(entries: list[str]) -> list[str]:
     """Keys up to the requested reading on the alternate screen."""
-    return keystrokes(*entries)
+    return keystrokes(*(entries[:-1] if entries[-1] == "" and "cat" in entries else entries))
 
 
 MOMENTS = {"typing the constant": _typing_the_constant, "reading shown": _reading_shown}
@@ -190,7 +190,8 @@ def _end(capsys: pytest.CaptureFixture[str], command: str, backend: FakeTerminal
 class TestEveryEndingRestoresTheTerminal:
     @pytest.mark.parametrize("command", COMMANDS)
     def test_completed_observation_restores_input_then_the_screen(self, capsys, command):
-        backend = _InterruptibleBackend(keys=[*keystrokes(*ENTRIES[command]), "ENTER"])
+        dismiss = [] if command == "chart" else ["ENTER"]
+        backend = _InterruptibleBackend(keys=[*keystrokes(*ENTRIES[command]), *dismiss])
 
         ended = _end(capsys, command, backend)
 
@@ -377,10 +378,11 @@ class TestLaterSessionInTheSameProcess:
         ids=["completed", "ctrl-c", "ctrl-d", "termination request", "unexpected failure"],
     )
     def test_knows_nothing_of_the_earlier_observation(self, capsys, epoch_calculations, ending):
-        main(["chart"], terminal=lambda: _InterruptibleBackend(keys=[*keystrokes(*ENTRIES["chart"]), ending]))
+        keys = keystrokes(*ENTRIES["chart"]) if ending == "ENTER" else [*_reading_shown(ENTRIES["chart"]), ending]
+        main(["chart"], terminal=lambda: _InterruptibleBackend(keys=keys))
         capsys.readouterr()
         earlier_calculations = list(epoch_calculations)
-        later = _InterruptibleBackend(keys=[*keystrokes(*LATER_CHART), "ENTER"])
+        later = _InterruptibleBackend(keys=keystrokes(*LATER_CHART))
 
         ended = _end(capsys, "chart", later)
 
@@ -411,11 +413,16 @@ def _submitted(prompts: list[str], entries: list[str]) -> Entries:
 
 
 CHART_UNTIL_THE_CONSTANT = [*_submitted(CHART_PROMPTS[:2], ENTRIES["chart"][:2]), (CHART_PROMPTS[2], CONSTANT[:8])]
-CHART_CAT = _submitted(CHART_PROMPTS, ENTRIES["chart"])
+CHART_CAT = _submitted(CHART_PROMPTS, ENTRIES["chart"][:-1])
 
 
 def _dismiss(session: TerminalSession) -> None:
     session.wait_for(_shows(RESULTS_FOOTER))
+    session.type("\r")
+
+
+def _end_chart(session: TerminalSession) -> None:
+    session.wait_for(_shows("Constellation for epoch 2027: "))
     session.type("\r")
 
 
@@ -432,7 +439,7 @@ def _terminate(session: TerminalSession) -> None:
 
 
 def _terminate_reading(session: TerminalSession) -> None:
-    session.wait_for(_shows(RESULTS_FOOTER))
+    session.wait_for(_shows("Constellation for epoch 2027: "))
     _terminate(session)
 
 
@@ -510,7 +517,7 @@ class TestLaterProcess:
     @pytest.mark.parametrize(
         ("argv", "entries", "end"),
         [
-            (MODULE_PARADE, CHART_CAT, _dismiss),
+            (MODULE_PARADE, CHART_CAT, _end_chart),
             (MODULE_PARADE, CHART_UNTIL_THE_CONSTANT, _ctrl_c),
             (MODULE_PARADE, CHART_UNTIL_THE_CONSTANT, _terminate),
             (FAILING_PARADE, CHART_CAT, _let_it_fail),
@@ -523,7 +530,7 @@ class TestLaterProcess:
         workspace = _workspace(tmp_path)
         _run([*argv, "chart"], workspace, entries, end)
 
-        later = _run([*MODULE_PARADE, "chart"], workspace, _submitted(CHART_PROMPTS, LATER_CHART), _dismiss)
+        later = _run([*MODULE_PARADE, "chart"], workspace, _submitted(CHART_PROMPTS, LATER_CHART[:-1]), _end_chart)
 
         assert later.status == 0
         assert later.terminal.alternate_screen == LATER_CHART_SCREEN

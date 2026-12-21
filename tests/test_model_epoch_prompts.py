@@ -51,7 +51,7 @@ REFERENCE_OBSERVATIONS: dict[str, tuple[list[str], list[str]]] = {
     "observe": (["1", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c"], ["Epoch 2026    Cycle 1    Phase 24"]),
     "interpret": (["3", CAFE_UNDER_STARS, "9"], ['Epoch 2026    Cycle 3    Phase 9    "t"']),
     "chart": (
-        [CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat"],
+        [CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", ""],
         ["Epoch 2026    Orbital model 02", "January     24", "February     9", "March        9"],
     ),
     "read": ([CAFE_UNDER_STARS, "24,9,9", ""], ['Epoch 2026    "cat"']),
@@ -120,6 +120,8 @@ def _reference_keys(command: str, model: str = "02", *corrections: str) -> list[
 
 def _reference_results(command: str) -> str:
     _, rows = REFERENCE_OBSERVATIONS[command]
+    if command == "chart":
+        return "".join(f"{row}\n" for row in rows) + "Constellation for epoch 2027: \n"
     return "Observation results\n\n" + "".join(f"{row}\n" for row in rows) + RESULTS_FOOTER
 
 
@@ -130,7 +132,7 @@ def _boundary_entries(command: str, epoch: int) -> tuple[list[str], str]:
         "observe": (["1", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c"], f"Epoch {epoch:04d}    Cycle 1    Phase "),
         "interpret": (["1", CAFE_UNDER_STARS, day], f'Epoch {epoch:04d}    Cycle 1    Phase {day}    "'),
         "chart": (
-            [CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat"],
+            [CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", *([""] if epoch < 9999 else [])],
             f"Epoch {epoch:04d}    Orbital model 02\nJanuary     ",
         ),
         "read": ([CAFE_UNDER_STARS, day, *([""] if epoch < 9999 else [])], f'Epoch {epoch:04d}    "'),
@@ -187,8 +189,13 @@ class TestEpoch:
         session = _session(capsys, command, [*keystrokes("02", entry, *entries), "ENTER"])
 
         assert session.screen.startswith(f"{OPENING[command]}Orbital model: 02\nEpoch: {entry}\n")
-        assert f"Observation results\n\n{first_row}" in session.screen
-        assert session.screen.endswith(RESULTS_FOOTER)
+        if command == "chart":
+            assert f"Constellation for epoch {epoch:04d}: \n{first_row}" in session.screen
+            ending = RESULTS_FOOTER if epoch == 9999 else f"Constellation for epoch {epoch + 1:04d}: \n"
+            assert session.screen.endswith(ending)
+        else:
+            assert f"Observation results\n\n{first_row}" in session.screen
+            assert session.screen.endswith(RESULTS_FOOTER)
         assert epoch_calculations == [epoch]
 
     @pytest.mark.parametrize(

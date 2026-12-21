@@ -96,10 +96,14 @@ CREATIONS = [
     Creation(
         "chart",
         ["02", "2026"],
-        ["cat"],
+        ["cat", ""],
         EPOCH_REMINDER + "Orbital model: 02\nEpoch: 2026\n",
         "Constellation for epoch 2026: \n"
-        + _results("Epoch 2026    Orbital model 02", "January     24", "February     9", "March        9"),
+        "Epoch 2026    Orbital model 02\n"
+        "January     24\n"
+        "February     9\n"
+        "March        9\n"
+        "Constellation for epoch 2027: \n",
     ),
 ]
 MISMATCHES = [

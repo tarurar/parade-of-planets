@@ -96,17 +96,18 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
             ("Gravitational constant: ", CONSTANT),
             ("Confirm gravitational constant: ", CONSTANT),
             ("Constellation for epoch 2026: ", "cat"),
+            ("Constellation for epoch 2027: ", ""),
         ],
         EPOCH_REMINDER + "Orbital model: 02\n"
         "Epoch: 2026\n"
         "Gravitational constant: \n"
         "Confirm gravitational constant: \n"
         "Constellation for epoch 2026: \n"
-        "Observation results\n\n"
         "Epoch 2026    Orbital model 02\n"
         "January     24\n"
         "February     9\n"
-        "March        9\n" + RESULTS_FOOTER,
+        "March        9\n"
+        "Constellation for epoch 2027: \n",
     ),
     "read": (
         [
@@ -163,15 +164,18 @@ def _files(workspace: Path) -> dict[str, bytes]:
     return {str(path.relative_to(workspace)): path.read_bytes() for path in workspace.rglob("*") if path.is_file()}
 
 
-def _observe(argv: list[str], entries: Entries, workspace: Path, env: dict[str, str]) -> Observation:
-    """Type each entry once its prompt appears, then dismiss the results with a separate Enter."""
+def _observe(
+    argv: list[str], entries: Entries, workspace: Path, env: dict[str, str], *, dismiss: bool = True
+) -> Observation:
+    """Type each entry once its prompt appears, then dismiss the results with a separate Enter when shown."""
     terminal = VirtualTerminal("supported", normal_screen=SHELL)
     with TerminalSession(argv, terminal, cwd=workspace, env=env) as session:
         for prompt, entry in entries:
             session.wait_for(_shows(prompt))
             session.type(f"{entry}\r")
-        session.wait_for(_shows(RESULTS_FOOTER))
-        session.type("\r")
+        if dismiss:
+            session.wait_for(_shows(RESULTS_FOOTER))
+            session.type("\r")
         status = session.wait()
         settings = session.input_settings()
     return Observation(status, terminal, settings)
@@ -204,11 +208,13 @@ class TestCompleteObservation:
         entries, transcript = OBSERVATIONS[command]
         workspace = _workspace(tmp_path)
 
-        observation = _observe([*parade, command], entries, workspace, _environment(workspace))
+        observation = _observe(
+            [*parade, command], entries, workspace, _environment(workspace), dismiss=RESULTS_FOOTER in transcript
+        )
 
         assert observation.status == 0
         assert observation.terminal.alternate_screen == transcript
-        assert observation.terminal.erasures == [True]
+        assert observation.terminal.erasures == ([] if command == "chart" else [True])
         assert observation.terminal.normal_screen == SHELL
         requests = observation.terminal.alternate_screen_requests
         assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]

@@ -33,7 +33,7 @@ OBSERVATIONS: dict[str, tuple[list[str], list[str]]] = {
     "observe": (["02", "2026", "1", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c"], ["Epoch 2026    Cycle 1    Phase 24"]),
     "interpret": (["02", "2026", "3", CAFE_UNDER_STARS, "9"], ['Epoch 2026    Cycle 3    Phase 9    "t"']),
     "chart": (
-        ["02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat"],
+        ["02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "cat", ""],
         ["Epoch 2026    Orbital model 02", "January     24", "February     9", "March        9"],
     ),
     "read": (["02", "2026", CAFE_UNDER_STARS, "24,9,9", ""], ['Epoch 2026    "cat"']),
@@ -52,7 +52,7 @@ CORRECTED_OBSERVATIONS: dict[str, tuple[list[str], list[str]]] = {
         [MODEL_CORRECTION, EPOCH_CORRECTION, CYCLE_CORRECTION, TOO_SHORT, MISMATCH, BODY_CORRECTION],
     ),
     "chart": (
-        ["03", "02", "10000", "2026", *CORRECTED_CONSTANT, "Cat", "cat"],
+        ["03", "02", "10000", "2026", *CORRECTED_CONSTANT, "Cat", "cat", ""],
         [MODEL_CORRECTION, EPOCH_CORRECTION, TOO_SHORT, MISMATCH, CONSTELLATION_CORRECTION],
     ),
 }
@@ -80,7 +80,8 @@ class Session:
 
 
 def _session(capsys, command: str, entries: list[str]) -> Session:
-    backend = FakeTerminalBackend(keys=keystrokes(*entries) + DISMISS)
+    dismiss = [] if command == "chart" else DISMISS
+    backend = FakeTerminalBackend(keys=keystrokes(*entries) + dismiss)
 
     status = main([command], terminal=lambda: backend)
 
@@ -90,6 +91,8 @@ def _session(capsys, command: str, entries: list[str]) -> Session:
 
 def _results(command: str) -> str:
     _, rows = OBSERVATIONS[command]
+    if command == "chart":
+        return "".join(f"{row}\n" for row in rows) + "Constellation for epoch 2027: \n"
     return "Observation results\n\n" + "".join(f"{row}\n" for row in rows) + RESULTS_FOOTER
 
 
