@@ -838,9 +838,13 @@ class PosixTerminalBackend:
         if self._typed_ahead:
             byte, self._typed_ahead = self._typed_ahead[:1], self._typed_ahead[1:]
             return byte
-        if timeout is not None and not select.select([self._input_fd], [], [], timeout)[0]:
-            return None
-        return os.read(self._input_fd, 1)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            if not select.select([self._input_fd], [], [], _remaining(deadline))[0]:
+                return None
+            byte = os.read(self._input_fd, 1)
+            if byte or select.select([self._input_fd], [], [], 0)[0]:
+                return byte
 
     def _restore_settings(self, original: list[Any]) -> None:
         self._original_input = None
@@ -878,6 +882,8 @@ class PosixTerminalBackend:
             if select.select([self._input_fd], [], [], remaining)[0]:
                 chunk = os.read(self._input_fd, _READ_SIZE)
                 if not chunk:
+                    if not select.select([self._input_fd], [], [], 0)[0]:
+                        continue
                     break  # the terminal hung up
                 received += chunk
             if report := _ALTERNATE_SCREEN_REPORT.search(received):
@@ -905,7 +911,7 @@ def _hidden_settings(settings: list[Any]) -> list[Any]:
     """Keep typing, newlines included, off the screen and pass on each key unchanged. Ctrl-C keeps working."""
     iflag, oflag, cflag, lflag, ispeed, ospeed, cc = settings
     cc = list(cc)
-    cc[termios.VMIN] = 1
+    cc[termios.VMIN] = 0
     cc[termios.VTIME] = 0
     return [_clean_iflag(iflag), oflag, cflag, lflag & ~(_echo_flags() | termios.ICANON), ispeed, ospeed, cc]
 

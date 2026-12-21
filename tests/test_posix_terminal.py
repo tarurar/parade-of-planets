@@ -1222,3 +1222,31 @@ class TestProtectedEntryDuringTheObservation:
         assert str(raised.value) == HIDDEN_INPUT_LOST
         assert terminal.alternate_screen == ""
         assert terminal.normal_screen == PROMPT
+
+    def test_input_flushed_between_select_and_read_does_not_block_or_falsely_eof(self, monkeypatch):
+        real_select = select.select
+        flushed = False
+
+        with TerminalDevice(VirtualTerminal("supported")) as device:
+            backend = _hidden_backend(device)
+
+            def flush_once(rlist, wlist, xlist, timeout=None):
+                nonlocal flushed
+                result = real_select(rlist, wlist, xlist, timeout)
+                if not flushed and device.fd in result[0]:
+                    flushed = True
+                    termios.tcflush(device.fd, termios.TCIFLUSH)
+                return result
+
+            monkeypatch.setattr(select, "select", flush_once)
+            device.type("x")
+            started = time.monotonic()
+            first = backend.read_key(timeout=0.05)
+            elapsed = time.monotonic() - started
+            device.type("y")
+            second = backend.read_key(timeout=0.05)
+
+        assert flushed
+        assert first is None
+        assert elapsed < 0.5
+        assert second == "y"
