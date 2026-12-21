@@ -194,12 +194,15 @@ Each call performs the 2 GiB epoch calculation once.
   required capitals, digits or punctuation, and ask for the constant again
   to confirm it. If the two entries differ, both are asked for again.
 - `observe` and `chart` also decline a phrase made only of whitespace, one
-  character repeated throughout or a short sequence repeated throughout,
-  such as `abcabcabcabcabcabc`, and ask again without showing the entry.
-  Spaces in any other phrase stay significant, and a constellation may
-  still consist entirely of voids.
-- `interpret` and `read` ask once, with no minimum length, repetition check
-  or confirmation, so an existing chart stays readable.
+  character repeated throughout, a short sequence repeated throughout
+  (such as `abcabcabcabcabcabc`) or an exact match on the bundled offline
+  list of common weak choices, and ask again without showing the entry.
+  Longer phrases that merely contain a listed word or phrase remain
+  accepted, spaces in any other phrase stay significant, and a
+  constellation may still consist entirely of voids.
+- `interpret` and `read` ask once, with no minimum length, repetition
+  check, common-phrase check or confirmation, so an existing chart stays
+  readable even if its phrase is later added to the list.
 
 ## Development Setup
 

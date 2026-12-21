@@ -3,6 +3,7 @@
 import hmac
 import unicodedata
 
+from parade import weak_constants
 from parade.errors import UnsupportedUnicodeError as UnsupportedUnicodeError
 from parade.errors import WeakGravitationalConstantError
 
@@ -43,6 +44,10 @@ def validate_new_gravitational_constant(phrase: str) -> str:
     repetition = _repetition(text)
     if repetition is not None:
         raise WeakGravitationalConstantError(_REPETITION_MESSAGES[repetition], reason=repetition)
+    if text in weak_constants.COMMON_WEAK_CONSTANTS:
+        raise WeakGravitationalConstantError(
+            "That gravitational constant is too common. Choose another phrase.", reason="common_phrase"
+        )
     return text
 
 
