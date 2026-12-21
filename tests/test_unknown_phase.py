@@ -275,7 +275,7 @@ class TestRejectsQuestionMarkAsBody:
     def test_run_chart_rejects_question_mark_before_argon2(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]], constellation: str
     ) -> None:
-        keys = [*keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, constellation, "cat"), "ENTER"]
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, constellation, "cat", "")
 
         screen, output = _run_session(capsys, run_chart, keys)
 
@@ -283,8 +283,9 @@ class TestRejectsQuestionMarkAsBody:
             EPOCH_REMINDER + "Orbital model: 02\nEpoch: 2026\n"
             "Gravitational constant: \nConfirm gravitational constant: \n"
             f"Constellation for epoch 2026: \n{CONSTELLATION_CORRECTION}Constellation for epoch 2026: \n"
-            + "Observation results\n\nEpoch 2026    Orbital model 02\n"
-            "January     24\nFebruary     9\nMarch        9\n" + RESULTS_FOOTER
+            "Epoch 2026    Orbital model 02\n"
+            "January     24\nFebruary     9\nMarch        9\n"
+            "Constellation for epoch 2027: \n"
         )
         assert "?" not in CONSTELLATION_CORRECTION
         assert output == ""

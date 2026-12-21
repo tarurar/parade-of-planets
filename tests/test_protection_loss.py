@@ -66,17 +66,18 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
             ("Gravitational constant: ", CONSTANT),
             ("Confirm gravitational constant: ", CONSTANT),
             ("Constellation for epoch 2026: ", "cat"),
+            ("Constellation for epoch 2027: ", ""),
         ],
         EPOCH_REMINDER + "Orbital model: 02\n"
         "Epoch: 2026\n"
         "Gravitational constant: \n"
         "Confirm gravitational constant: \n"
         "Constellation for epoch 2026: \n"
-        "Observation results\n\n"
         "Epoch 2026    Orbital model 02\n"
         "January     24\n"
         "February     9\n"
-        "March        9\n" + RESULTS_FOOTER,
+        "March        9\n"
+        "Constellation for epoch 2027: \n",
     ),
     "read": (
         [
@@ -93,6 +94,26 @@ OBSERVATIONS: dict[str, tuple[Entries, str]] = {
         "Phases for epoch 2027: \n"
         "Observation results\n\n"
         'Epoch 2026    "cat"\n' + RESULTS_FOOTER,
+    ),
+}
+# Observations that keep results on screen waiting at "Press Enter to exit".
+VIEWING_OBSERVATIONS: dict[str, tuple[Entries, str]] = {
+    **{command: OBSERVATIONS[command] for command in ("observe", "interpret", "read")},
+    "chart": (
+        [
+            ("Orbital model: ", "02"),
+            ("Epoch: ", "9999"),
+            ("Gravitational constant: ", CONSTANT),
+            ("Confirm gravitational constant: ", CONSTANT),
+            ("Constellation for epoch 9999: ", "c"),
+        ],
+        EPOCH_REMINDER + "Orbital model: 02\n"
+        "Epoch: 9999\n"
+        "Gravitational constant: \n"
+        "Confirm gravitational constant: \n"
+        "Constellation for epoch 9999: \n"
+        "Epoch 9999    Orbital model 02\n"
+        "January     11\n" + RESULTS_FOOTER,
     ),
 }
 COMMANDS = list(OBSERVATIONS)
@@ -131,7 +152,7 @@ def epoch_calculations(monkeypatch):
         calculations.append(epoch)
         for event in during:
             event()
-        return REFERENCE_EPOCH_RESULTS[normalized_constant_bytes, epoch]
+        return REFERENCE_EPOCH_RESULTS.get((normalized_constant_bytes, epoch), bytes(32))
 
     monkeypatch.setattr(observatory, "derive_epoch_key", calculate)
     return calculations, during
@@ -153,7 +174,17 @@ def _shown_until(transcript: str, prompt: str) -> str:
 
 
 def _results(transcript: str) -> str:
-    return transcript[transcript.index("Observation results") :]
+    if "Observation results" in transcript:
+        return transcript[transcript.index("Observation results") :]
+    return transcript[transcript.index("Epoch 2026    Orbital model") :]
+
+
+def _calculated_before(command: str, prompt: str) -> list[int]:
+    if command == "read" and prompt == "Phases for epoch 2027: ":
+        return [2026]
+    if command == "chart" and prompt == "Constellation for epoch 2027: ":
+        return [2026]
+    return []
 
 
 def _lost_during_entry(capsys, command: str, index: int, loss: str) -> tuple[Outcome, FakeTerminalBackend]:
@@ -180,7 +211,7 @@ class TestLossDuringEntry:
         _, backend = _lost_during_entry(capsys, command, index, loss)
 
         assert list(backend.keys) == [*_typed(entries[index:]), "ENTER"][1:]
-        assert calculations == ([2026] if command == "read" and entries[index][0] == "Phases for epoch 2027: " else [])
+        assert calculations == _calculated_before(command, entries[index][0])
         assert backend.unprotected_reads == 0
 
     @pytest.mark.parametrize(("command", "index", "loss"), _losses_during_entries(LOSSES))
@@ -212,7 +243,7 @@ class TestLossDuringCalculation:
         assert outcome.stderr == LOST_MESSAGES[loss]
         assert outcome.stdout == ""
         after_calculation = "Phases for epoch 2027: \n" if command == "read" else ""
-        expected_keys = ["ENTER", "ENTER"] if command == "read" else ["ENTER"]
+        expected_keys = ["ENTER", "ENTER"] if command in ("chart", "read") else ["ENTER"]
         assert backend.screen == transcript.removesuffix(after_calculation + _results(transcript))
         assert backend.erasures == 0
         assert backend.normal_screen == ""
@@ -223,7 +254,7 @@ class TestLossWhileViewingResults:
     @pytest.mark.parametrize("loss", LOSSES)
     @pytest.mark.parametrize("command", COMMANDS)
     def test_stops_without_repeating_the_results(self, capsys, epoch_calculations, command, loss):
-        entries, transcript = OBSERVATIONS[command]
+        entries, transcript = VIEWING_OBSERVATIONS[command]
         backend = FakeTerminalBackend(keys=[*_typed(entries), loss, "ENTER", "ENTER"])
 
         outcome = _observe(capsys, command, backend)
@@ -268,7 +299,7 @@ class TestWindowsConsoleLossDuringEntry:
 
         assert console.units_read == len(_console_typing(entries[:index])) + 1
         assert console.unread == ""
-        assert calculations == ([2026] if command == "read" and entries[index][0] == "Phases for epoch 2027: " else [])
+        assert calculations == _calculated_before(command, entries[index][0])
 
     @pytest.mark.parametrize(("command", "index", "loss"), _losses_during_entries(list(CONSOLE_LOSSES)))
     def test_shows_nothing_more_and_restores_the_console(self, capsys, epoch_calculations, command, index, loss):
@@ -288,7 +319,7 @@ class TestWindowsConsoleLossWhileViewingResults:
     @pytest.mark.parametrize("loss", list(CONSOLE_LOSSES))
     @pytest.mark.parametrize("command", COMMANDS)
     def test_stops_without_repeating_the_results(self, capsys, epoch_calculations, command, loss):
-        entries, transcript = OBSERVATIONS[command]
+        entries, transcript = VIEWING_OBSERVATIONS[command]
         console = FakeKernel32(typed=_console_typing(entries) + "\r\r")
         lose, message = CONSOLE_LOSSES[loss]
         console.while_waiting[len(_console_typing(entries))] = lambda: lose(console)
@@ -298,7 +329,8 @@ class TestWindowsConsoleLossWhileViewingResults:
         assert outcome.status == 1
         assert outcome.stderr == message
         assert outcome.stdout == ""
-        assert [buffer.text for buffer in console.created_buffers] == [_results(transcript)]
+        expected_buffer = transcript if command == "chart" else _results(transcript)
+        assert [buffer.text for buffer in console.created_buffers] == [expected_buffer]
         assert console.original_buffer.text == ""
         assert console.units_read == len(_console_typing(entries)) + 1
         assert console.unread == ""

@@ -76,17 +76,29 @@ def run_interpret(terminal: ProtectedTerminal) -> None:
 
 
 def run_chart(terminal: ProtectedTerminal) -> None:
-    """List the phase to mark in each cycle for a constellation, without showing the constellation."""
+    """List the phase to mark in each cycle across consecutive epochs, without showing any constellation."""
     terminal.write_line(_EPOCH_REMINDER)
     model = prompt_orbital_model(terminal)
     epoch = prompt_epoch(terminal)
     constant = prompt_new_gravitational_constant(terminal)
-    constellation = prompt_constellation(terminal, epoch)
-    if constellation is None:
-        return
-    chart = chart_constellation(constellation, epoch, constant, orbital_model=model)
-    rows = [f"{MONTHS[cycle - 1]:<12}{phase:>2}" for cycle, phase in chart]
-    show_observation_results(terminal, [f"Epoch {epoch:04d}    Orbital model {model}", *rows])
+    while epoch <= MAX_EPOCH:
+        constellation = prompt_constellation(terminal, epoch)
+        if constellation is None:
+            return
+        chart = chart_constellation(constellation, epoch, constant, orbital_model=model)
+        _write_chart(terminal, epoch, model, chart)
+        if epoch == MAX_EPOCH:
+            terminal.write_line()
+            terminal.wait_for_enter("Press Enter to exit")
+            return
+        epoch += 1
+
+
+def _write_chart(terminal: ProtectedTerminal, epoch: int, model: str, chart: Sequence[tuple[int, int]]) -> None:
+    """List one epoch's phases on the active alternate screen without showing the constellation."""
+    terminal.write_line(f"Epoch {epoch:04d}    Orbital model {model}")
+    for cycle, phase in chart:
+        terminal.write_line(f"{MONTHS[cycle - 1]:<12}{phase:>2}")
 
 
 def run_read(terminal: ProtectedTerminal) -> None:

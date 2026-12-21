@@ -41,7 +41,6 @@ from tests.test_cli import ENTRY_POINTS, EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026, CAFE_UNDER_STARS_DECOMPOSED
 
 SHELL = "observer@fictional-observatory:~$ "
-RESULTS_FOOTER = "\nPress Enter to exit"
 CONSTELLATION_CORRECTION = "Enter one to twelve celestial bodies: lowercase letters from a to z, or spaces for voids.\n"
 SENTINEL = "sentinel!99"
 
@@ -62,10 +61,6 @@ REFERENCE_2029_PHASES = [
     (11, 10),
     (12, 21),
 ]
-
-
-def _results(*rows: str) -> str:
-    return "Observation results\n\n" + "".join(f"{row}\n" for row in rows) + RESULTS_FOOTER
 
 
 @pytest.fixture
@@ -274,7 +269,7 @@ class TestRunChartSession:
     def test_single_body_lists_only_january_without_calendar_grid(
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]], body: str, expected_row: str
     ) -> None:
-        keys = [*keystrokes("2", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, body), "ENTER"]
+        keys = keystrokes("2", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, body, "")
 
         outcome = _run_chart_cli(capsys, keys)
 
@@ -282,7 +277,9 @@ class TestRunChartSession:
         assert outcome.screen == (
             EPOCH_REMINDER + "Orbital model: 2\nEpoch: 2026\n"
             "Gravitational constant: \nConfirm gravitational constant: \n"
-            "Constellation for epoch 2026: \n" + _results("Epoch 2026    Orbital model 02", expected_row)
+            "Constellation for epoch 2026: \n"
+            f"Epoch 2026    Orbital model 02\n{expected_row}\n"
+            "Constellation for epoch 2027: \n"
         )
         for month in MONTHS[1:]:
             assert month not in outcome.screen
@@ -295,12 +292,14 @@ class TestRunChartSession:
         self, capsys: pytest.CaptureFixture[str], epoch_key_spy: list[tuple[bytes, int]]
     ) -> None:
         constellation = "abcdefghijkl"
-        keys = [*keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, constellation), "ENTER"]
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, constellation, "")
 
         outcome = _run_chart_cli(capsys, keys)
 
         assert outcome.status == 0
-        results_body = outcome.screen.split("Observation results\n\n", 1)[1].split("\n\nPress Enter to exit", 1)[0]
+        results_body = outcome.screen.split("Constellation for epoch 2026: \n", 1)[1].split(
+            "\nConstellation for epoch 2027: \n", 1
+        )[0]
         lines = results_body.splitlines()
         assert lines[0] == "Epoch 2026    Orbital model 02"
         assert len(lines[1:]) == 12
@@ -396,24 +395,27 @@ class TestChartAtTheTerminal:
             (f"Constellation for epoch {epoch}: ", "cat"),
         ]
 
+        next_prompt = f"Constellation for epoch {int(epoch) + 1:04d}: "
         with TerminalSession([*parade_command, "chart"], terminal, cwd=workspace, env=_environment(workspace)) as sess:
             shown = _type_entries(sess, entries)
-            sess.wait_for(_shows_next(RESULTS_FOOTER, shown))
+            sess.wait_for(_shows_next(next_prompt, shown))
             sess.type("\r")
             status = sess.wait()
 
         assert status == 0
+        chart_rows = "".join(f"{row}\n" for row in expected_rows)
         assert terminal.alternate_screen == (
             EPOCH_REMINDER + f"Orbital model: {model}\nEpoch: {epoch}\n"
             "Gravitational constant: \nConfirm gravitational constant: \n"
-            f"Constellation for epoch {epoch}: \n" + _results(f"Epoch {epoch}    Orbital model 02", *expected_rows)
+            f"Constellation for epoch {epoch}: \n"
+            f"Epoch {epoch}    Orbital model 02\n{chart_rows}{next_prompt}\n"
         )
         for unused_month in MONTHS[3:]:
             assert unused_month not in terminal.alternate_screen
         assert "Mo Tu We" not in terminal.alternate_screen
         assert "cat" not in terminal.alternate_screen + terminal.normal_screen
         assert CAFE_UNDER_STARS not in terminal.alternate_screen + terminal.normal_screen
-        assert terminal.erasures == [True]
+        assert terminal.erasures == []
         requests = terminal.alternate_screen_requests
         assert requests == [ENTER, QUERY, *[QUERY] * (len(requests) - 3), LEAVE]
         assert terminal.normal_screen == SHELL
@@ -437,7 +439,7 @@ class TestChartAtTheTerminal:
 
         with TerminalSession([*parade_command, "chart"], terminal, cwd=workspace, env=_environment(workspace)) as sess:
             shown = _type_entries(sess, entries)
-            sess.wait_for(_shows_next(RESULTS_FOOTER, shown))
+            sess.wait_for(_shows_next("Constellation for epoch 2027: ", shown))
             sess.type("\r")
             status = sess.wait()
 
@@ -448,7 +450,8 @@ class TestChartAtTheTerminal:
             "Gravitational constant: \nConfirm gravitational constant: \n"
             + expected_retries
             + "Constellation for epoch 2026: \n"
-            + _results("Epoch 2026    Orbital model 02", "January     24", "February     9", "March        9")
+            + "Epoch 2026    Orbital model 02\nJanuary     24\nFebruary     9\nMarch        9\n"
+            + "Constellation for epoch 2027: \n"
         )
         for bad in rejected:
             assert bad not in terminal.alternate_screen
