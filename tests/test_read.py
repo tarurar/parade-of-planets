@@ -40,7 +40,7 @@ SENTINEL = "99sentinel"
 
 
 def _empty(cycle: int, month: str) -> str:
-    return f"Cycle {cycle} ({month}) is empty. Enter a day.\n"
+    return f"Cycle {cycle} ({month}) is empty. Enter a day or ?.\n"
 
 
 def _impossible(cycle: int, month: str) -> str:

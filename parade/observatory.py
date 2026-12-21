@@ -8,6 +8,7 @@ from collections.abc import Sequence
 
 from parade.catalog import validate_celestial_body
 from parade.constant import normalize_gravitational_constant
+from parade.errors import InvalidPhaseError
 from parade.model02 import (
     MAX_CYCLE,
     ORBITAL_MODEL_02,
@@ -18,6 +19,8 @@ from parade.model02 import (
     validate_epoch,
     validate_phase,
 )
+
+UNKNOWN_PHASE = "?"
 
 
 def observe_phase(
@@ -60,19 +63,34 @@ def chart_constellation(
 
 
 def read_constellation_chart(
-    phases: Sequence[int], epoch: int, constant: str, *, orbital_model: str | int = ORBITAL_MODEL_02
+    phases: Sequence[int | str], epoch: int, constant: str, *, orbital_model: str | int = ORBITAL_MODEL_02
 ) -> str:
-    """Return the constellation that the phases represent, starting in January."""
+    """Return the constellation that the phases represent, starting in January.
+
+    Each ``"?"`` entry reserves an unreadable cycle and stays ``"?"`` in the result.
+    """
     parse_orbital_model(orbital_model)
     validate_epoch(epoch)
     _validate_position_count(len(phases), "Chart")
-    for cycle, phase in enumerate(phases, start=1):
-        validate_phase(phase, epoch, cycle, orbital_model=orbital_model)
-    epoch_key = _epoch_key(constant, epoch, orbital_model)
+    validated = [
+        _validate_read_phase(phase, epoch, cycle, orbital_model) for cycle, phase in enumerate(phases, start=1)
+    ]
+    normalized_constant = normalize_gravitational_constant(constant)
+    if all(phase is None for phase in validated):
+        return UNKNOWN_PHASE * len(validated)
+    epoch_key = derive_epoch_key(normalized_constant, epoch, orbital_model=orbital_model)
     return "".join(
-        pair_cycle(epoch_key, epoch, cycle, orbital_model=orbital_model)[1][phase]
-        for cycle, phase in enumerate(phases, start=1)
+        UNKNOWN_PHASE if phase is None else pair_cycle(epoch_key, epoch, cycle, orbital_model=orbital_model)[1][phase]
+        for cycle, phase in enumerate(validated, start=1)
     )
+
+
+def _validate_read_phase(phase: int | str, epoch: int, cycle: int, orbital_model: str | int) -> int | None:
+    if type(phase) is str and phase == UNKNOWN_PHASE:
+        return None
+    if not isinstance(phase, int):
+        raise InvalidPhaseError(cycle, "impossible")
+    return validate_phase(phase, epoch, cycle, orbital_model=orbital_model)
 
 
 def _validate_position_count(count: int, subject: str) -> None:
