@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import select
 import signal
 import sys
 from collections.abc import Callable, Iterator
@@ -27,7 +28,7 @@ from typing import Any
 import pytest
 
 from parade import observatory
-from parade.cli import main
+from parade.cli import _TerminationGuard, main
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal, WindowsTerminalBackend
 from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FakeKernel32
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
@@ -119,6 +120,14 @@ class _InterruptibleBackend(FakeTerminalBackend):
         if key == BREAK:
             raise RuntimeError(f"{SENTINEL}: {CONSTANT}")
         return key
+
+
+class _FailsOnceBackend(FakeTerminalBackend):
+    """A terminal that refuses each request in ``failures`` once and accepts it afterwards."""
+
+    def _fail(self, request: str) -> None:
+        if (error := self.failures.pop(request, None)) is not None:
+            raise error
 
 
 class _RepeatedTerminationBackend(_InterruptibleBackend):
@@ -301,7 +310,7 @@ class TestFailedRestoration:
         assert ended.status == 1
         assert ended.stdout == ""
         assert ended.stderr == UNEXPECTED_FAILURE
-        assert backend.requests == RESTORED
+        assert backend.requests == [*RESTORED, "restore"]
         assert not backend.on_alternate_screen
 
     def test_failed_screen_restoration_is_reported_without_details(self, capsys):
@@ -314,32 +323,141 @@ class TestFailedRestoration:
         assert ended.status == 1
         assert ended.stdout == ""
         assert ended.stderr == UNEXPECTED_FAILURE
-        assert backend.requests == RESTORED
+        assert backend.requests == [*RESTORED, "leave"]
+        assert not backend.input_hidden
+
+    @pytest.mark.parametrize("request_name", ["restore", "leave"])
+    @pytest.mark.parametrize(
+        ("ending", "status", "diagnostic"),
+        [("ENTER", 1, UNEXPECTED_FAILURE), ("CTRL_C", 130, OBSERVATION_CANCELLED)],
+        ids=["completed", "cancelled"],
+    )
+    def test_step_that_fails_once_is_the_only_one_repeated(self, capsys, request_name, ending, status, diagnostic):
+        backend = _FailsOnceBackend(
+            failures={request_name: OSError(SENTINEL)}, keys=[*keystrokes(*ENTRIES["read"]), ending]
+        )
+
+        ended = _end(capsys, "read", backend)
+
+        assert (ended.status, ended.stderr) == (status, diagnostic)
+        assert backend.requests == [*RESTORED, request_name]
+        assert not backend.on_alternate_screen
         assert not backend.input_hidden
 
     @pytest.mark.parametrize(
-        ("flag", "observe", "expected"),
+        ("ending", "status", "diagnostic"),
+        [("\r", 1, UNEXPECTED_FAILURE), ("\x04", 130, OBSERVATION_CANCELLED)],
+        ids=["completed", "cancelled"],
+    )
+    def test_windows_console_that_fails_once_is_restored(self, capsys, ending, status, diagnostic):
+        class _FailsOnce(FakeKernel32):
+            def SetConsoleMode(self, handle: int, mode: int) -> int:
+                self.restores_input_mode = DEFAULT_INPUT_MODE in self.set_mode_calls
+                return super().SetConsoleMode(handle, mode)
+
+            def SetConsoleActiveScreenBuffer(self, handle: int) -> int:
+                self.restores_active_buffer = handle in self.set_active_calls
+                return super().SetConsoleActiveScreenBuffer(handle)
+
+        console = _FailsOnce(typed=f"{INTERPRET_TYPED}{ending}{TYPEAHEAD}\r")
+
+        ended = main(["interpret"], terminal=lambda: WindowsTerminalBackend(console))
+
+        assert ended == status
+        assert capsys.readouterr().err == diagnostic
+        assert console.set_mode_calls.count(DEFAULT_INPUT_MODE) == 2
+        assert console.input_mode == DEFAULT_INPUT_MODE
+        assert console.unread == ""
+        assert console.shows_original_buffer
+        assert console.open_handles == set()
+
+    @posix_only
+    @pytest.mark.parametrize("failures", [1, 2], ids=["one-refusal", "whole-first-attempt"])
+    @pytest.mark.parametrize(
+        ("ending", "status", "diagnostic"),
+        [("\r", 1, UNEXPECTED_FAILURE), ("\x04", 130, OBSERVATION_CANCELLED)],
+        ids=["completed", "cancelled"],
+    )
+    def test_posix_settings_refused_at_first_are_restored(
+        self, capsys, monkeypatch, ending, status, diagnostic, failures
+    ):
+        refused = 0
+
+        def refuse_at_first() -> None:
+            nonlocal refused
+            if refused < failures:
+                refused += 1
+                raise termios.error(5, "Input/output error")
+
+        _before_restoring_echo(monkeypatch, refuse_at_first)
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            before = termios.tcgetattr(device.fd)
+            device.type_when_shown("Orbital model: ", f"{INTERPRET_TYPED}{ending}{TYPEAHEAD}\r")
+            ended = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            after = termios.tcgetattr(device.fd)
+            unread = device.read_input(0.2)
+
+        assert refused == failures
+        assert ended == status
+        assert capsys.readouterr().err == diagnostic
+        assert after == before
+        assert after[3] & termios.ECHO
+        assert after[3] & termios.ICANON
+        assert unread == b""
+        assert_protected_requests(terminal.alternate_screen_requests)
+
+    @posix_only
+    def test_posix_screen_that_cannot_be_left_at_first_is_left(self, capsys, monkeypatch):
+        real_write = os.write
+        refused: list[bytes] = []
+
+        def refuse_first_leaving(fd: int, data: bytes) -> int:
+            if data == b"\x1b[?1049l" and not refused:
+                refused.append(data)
+                raise OSError(5, "Input/output error")
+            return real_write(fd, data)
+
+        monkeypatch.setattr(os, "write", refuse_first_leaving)
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            device.type_when_shown("Orbital model: ", f"{INTERPRET_TYPED}\x04")
+            status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+
+        assert len(refused) == 1
+        assert status == 130
+        assert not terminal.on_alternate_screen
+        assert_protected_requests(terminal.alternate_screen_requests)
+
+    @pytest.mark.parametrize(
+        ("flag", "flushes", "observe", "expected"),
         [
             pytest.param(
                 "flushes_input",
+                1,
                 lambda console: (console.input_mode, console.shows_original_buffer),
                 (DEFAULT_INPUT_MODE, True),
                 id="flushes-input",
             ),
             pytest.param(
                 "restores_input_mode",
+                2,
                 lambda console: (console.unread, console.shows_original_buffer),
                 ("", True),
                 id="restores-input-mode",
             ),
             pytest.param(
                 "closes_handles",
+                1,
                 lambda console: (console.shows_original_buffer, console.input_mode),
                 (True, DEFAULT_INPUT_MODE),
                 id="closes-handles",
             ),
             pytest.param(
                 "restores_active_buffer",
+                1,
                 lambda console: (console.open_handles, console.input_mode),
                 (set(), DEFAULT_INPUT_MODE),
                 id="restores-active-buffer",
@@ -347,7 +465,7 @@ class TestFailedRestoration:
         ],
     )
     def test_windows_cleanup_failure_reports_safe_diagnostic_and_finishes_other_steps(
-        self, capsys, flag, observe, expected
+        self, capsys, flag, flushes, observe, expected
     ):
         console = FakeKernel32(
             typed="".join(f"{entry}\r" for entry in ENTRIES["read"]) + "\r",
@@ -360,22 +478,14 @@ class TestFailedRestoration:
         assert status == 1
         assert captured.out == ""
         assert captured.err == UNEXPECTED_FAILURE
-        assert console.flush_attempts == 1
+        assert console.flush_attempts == flushes
         assert observe(console) == expected
 
     @posix_only
-    def test_sighup_during_posix_tcflush_finishes_restoration_and_returns_129(
+    def test_sighup_during_posix_flush_finishes_restoration_and_returns_129(
         self, capsys, monkeypatch, termination_requests
     ):
-        real_tcflush = termios.tcflush
-        flushed: list[int] = []
-
-        def interrupt_during_flush(fd: int, queue: int) -> None:
-            flushed.append(queue)
-            signal.raise_signal(signal.SIGHUP)
-            real_tcflush(fd, queue)
-
-        monkeypatch.setattr(termios, "tcflush", interrupt_during_flush)
+        restorations = _before_restoring_echo(monkeypatch, lambda: signal.raise_signal(signal.SIGHUP))
         terminal = VirtualTerminal("supported")
 
         with TerminalDevice(terminal) as device:
@@ -387,7 +497,7 @@ class TestFailedRestoration:
         captured = capsys.readouterr()
         assert status == 128 + signal.SIGHUP
         assert (captured.out, captured.err) == ("", OBSERVATION_CANCELLED)
-        assert flushed == [termios.TCIFLUSH]
+        assert restorations == [termios.TCSAFLUSH]
         assert unread == b""
         assert lflag & termios.ECHO
         assert lflag & termios.ICANON
@@ -416,18 +526,10 @@ class TestFailedRestoration:
         assert termination_requests == []
 
     @posix_only
-    def test_sigint_during_posix_tcflush_finishes_restoration_and_returns_130(
+    def test_sigint_during_posix_flush_finishes_restoration_and_returns_130(
         self, capsys, monkeypatch, termination_requests
     ):
-        real_tcflush = termios.tcflush
-        flushed: list[int] = []
-
-        def interrupt_during_flush(fd: int, queue: int) -> None:
-            flushed.append(queue)
-            signal.raise_signal(signal.SIGINT)
-            real_tcflush(fd, queue)
-
-        monkeypatch.setattr(termios, "tcflush", interrupt_during_flush)
+        restorations = _before_restoring_echo(monkeypatch, lambda: signal.raise_signal(signal.SIGINT))
         terminal = VirtualTerminal("supported")
 
         with TerminalDevice(terminal) as device:
@@ -439,7 +541,7 @@ class TestFailedRestoration:
         captured = capsys.readouterr()
         assert status == 130
         assert (captured.out, captured.err) == ("", OBSERVATION_CANCELLED)
-        assert flushed == [termios.TCIFLUSH]
+        assert restorations == [termios.TCSAFLUSH]
         assert unread == b""
         assert lflag & termios.ECHO
         assert lflag & termios.ICANON
@@ -524,7 +626,56 @@ class TestFailedRestoration:
         assert termination_requests == []
 
 
+def _before_restoring_echo(monkeypatch: pytest.MonkeyPatch, act: Callable[[], None]) -> list[int]:
+    """Run ``act`` before each change that turns echo back on after the observation, listing how each applies."""
+    real_tcsetattr = termios.tcsetattr
+    changes: list[int] = []
+
+    def tcsetattr(fd: int, when: int, settings: list[Any]) -> None:
+        if settings[3] & termios.ECHO and when != termios.TCSADRAIN:  # the startup query restores with TCSADRAIN
+            changes.append(when)
+            act()
+        real_tcsetattr(fd, when, settings)
+
+    monkeypatch.setattr(termios, "tcsetattr", tcsetattr)
+    return changes
+
+
 INTERPRET_TYPED = f"02\r2026\r3\r{CONSTANT}\r9\r"
+
+
+class _CtrlCTrace:
+    """Trace callbacks that deliver Ctrl-C once, as ``_sigint_at`` describes."""
+
+    def __init__(self, function: Callable[..., Any], line: int, after: Callable[..., Any] | None) -> None:
+        self._function = function.__code__
+        self._line = line
+        self._after = None if after is None else after.__code__
+        self._armed = after is None
+        self._lines_reached = 0
+
+    def on_call(self, frame: FrameType, event: str, arg: object) -> Any:
+        if frame.f_code is self._after:
+            return self._on_return
+        if frame.f_code is not self._function:
+            return None
+        self._interrupt_if_reached()
+        return self._on_line
+
+    def _on_return(self, frame: FrameType, event: str, arg: object) -> Any:
+        self._armed = self._armed or event == "return"
+        return self._on_return
+
+    def _on_line(self, frame: FrameType, event: str, arg: object) -> Any:
+        if self._armed and event == "line":
+            self._lines_reached += 1
+            self._interrupt_if_reached()
+        return self._on_line
+
+    def _interrupt_if_reached(self) -> None:
+        if self._armed and self._lines_reached == self._line:
+            sys.settrace(None)
+            signal.raise_signal(signal.SIGINT)
 
 
 @contextlib.contextmanager
@@ -533,37 +684,8 @@ def _sigint_at(function: Callable[..., Any], line: int, *, after: Callable[..., 
 
     With ``after``, count only the lines that run once that function has returned.
     """
-    armed = after is None
-    lines = 0
     earlier = sys.gettrace()
-
-    def interrupt() -> None:
-        sys.settrace(None)
-        signal.raise_signal(signal.SIGINT)
-
-    def on_call(frame: FrameType, event: str, arg: object) -> Any:
-        if after is not None and frame.f_code is after.__code__:
-            return on_return
-        if frame.f_code is not function.__code__:
-            return None
-        if armed and line == 0:
-            interrupt()
-        return on_line
-
-    def on_return(frame: FrameType, event: str, arg: object) -> Any:
-        nonlocal armed
-        armed = armed or event == "return"
-        return on_return
-
-    def on_line(frame: FrameType, event: str, arg: object) -> Any:
-        nonlocal lines
-        if armed and event == "line":
-            lines += 1
-            if lines == line:
-                interrupt()
-        return on_line
-
-    sys.settrace(on_call)
+    sys.settrace(_CtrlCTrace(function, line, after).on_call)
     try:
         yield
     finally:
@@ -605,6 +727,20 @@ class TestCtrlCOutsideTheCleanupGuard:
         assert not backend.on_alternate_screen
         assert not backend.input_hidden
 
+    def test_closing_finishes_a_restoration_interrupted_before_its_second_attempt(self):
+        backend = _FailsOnceBackend(failures={"restore": OSError(SENTINEL)})
+
+        with (
+            pytest.raises(KeyboardInterrupt),
+            _sigint_at(ProtectedTerminal._release, 6),
+            contextlib.closing(ProtectedTerminal(backend)) as closing,
+            closing,
+        ):
+            pass
+
+        assert backend.requests == [*RESTORED, "restore"]
+        assert not backend.input_hidden
+
 
 @posix_only
 @pytest.mark.usefixtures("epoch_calculations")
@@ -629,7 +765,7 @@ class TestCtrlCBetweenProtectionAndCleanup:
         ("function", "line"),
         [
             *((ProtectedTerminal.__exit__, line) for line in range(2)),
-            *((ProtectedTerminal._release, line) for line in range(5)),
+            *((ProtectedTerminal._release, line) for line in range(10)),
         ],
         ids=lambda value: getattr(value, "__name__", str(value)),
     )
@@ -651,6 +787,30 @@ class TestCtrlCBetweenProtectionAndCleanup:
         assert_protected_requests(terminal.alternate_screen_requests)
         signal.raise_signal(signal.SIGINT)
         assert termination_requests == [signal.SIGINT]
+
+
+@posix_only
+@pytest.mark.usefixtures("epoch_calculations")
+class TestCtrlCWhileTheGuardIsLeft:
+    @pytest.mark.parametrize("line", [0, 1])
+    def test_every_earlier_handler_and_the_terminal_are_back(self, capsys, termination_requests, line):
+        guarded = [signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGINT]
+        earlier = [signal.getsignal(sig) for sig in guarded]
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            before = termios.tcgetattr(device.fd)
+            device.type_when_shown("Orbital model: ", f"{INTERPRET_TYPED}\r")
+            with _sigint_at(_TerminationGuard.__exit__, line):
+                status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            after = termios.tcgetattr(device.fd)
+
+        assert status == 130
+        assert capsys.readouterr().err == OBSERVATION_CANCELLED
+        assert [signal.getsignal(sig) for sig in guarded] == earlier
+        assert after == before
+        assert_protected_requests(terminal.alternate_screen_requests)
+        assert termination_requests == []
 
 
 def _input_error() -> None:
@@ -761,6 +921,29 @@ class TestTypingLeftUnreadAtAPosixTerminal:
             unread = device.read_input(0.2)
             lflag = termios.tcgetattr(device.fd)[3]
         return status, unread, lflag, terminal
+
+    @pytest.mark.usefixtures("epoch_calculations")
+    @pytest.mark.parametrize(("ending", "status"), [("\r", 0), ("\x04", 130)], ids=["completed", "cancelled"])
+    def test_typing_while_the_settings_are_restored_never_reaches_the_next_program(self, monkeypatch, ending, status):
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+
+            def type_ahead() -> None:
+                device.type(f"{TYPEAHEAD}\r")
+                assert select.select([device.fd], [], [], 2.0)[0]
+
+            restorations = _before_restoring_echo(monkeypatch, type_ahead)
+            device.type_when_shown("Orbital model: ", f"{INTERPRET_TYPED}{ending}")
+            ended = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            unread = device.read_input(0.2)
+            lflag = termios.tcgetattr(device.fd)[3]
+
+        assert ended == status
+        assert len(restorations) == 1
+        assert unread == b""
+        assert lflag & termios.ECHO
+        assert lflag & termios.ICANON
 
     def test_typing_after_ctrl_d_never_reaches_the_next_program(self, capsys):
         typed = f"02\r2026\r3\r{CONSTANT[:8]}\x04{CONSTANT[8:]}\r9\r{TYPEAHEAD}\r"
