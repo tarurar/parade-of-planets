@@ -23,7 +23,6 @@ from types import FrameType, TracebackType
 from typing import Any, NoReturn, Self
 
 from parade.errors import ParadeError
-from parade.session import run_chart, run_interpret, run_observe, run_read
 from parade.terminal import ProtectedTerminal, TerminalBackend, system_terminal
 
 _LAUNCH_FAILED = 2
@@ -64,7 +63,6 @@ class _TerminationRequested(BaseException):
 class _Command:
     summary: str
     entries: str
-    run: Callable[[ProtectedTerminal], None]
 
 
 _COMMANDS = {
@@ -73,7 +71,6 @@ _COMMANDS = {
         entries="In a protected terminal session, enter the orbital model printed on the ephemeris, the epoch, "
         "the cycle, the gravitational constant and one celestial body: a lowercase letter from a to z, "
         "or a space for a void. The observatory shows the phase to circle in that cycle.",
-        run=run_observe,
     ),
     "interpret": _Command(
         summary="Find the celestial body at one phase in a chosen cycle.",
@@ -81,7 +78,6 @@ _COMMANDS = {
         "the cycle, the gravitational constant and one marked phase. The observatory shows the celestial "
         "body for that day, which may be a void. Use it to read March alone when the January and February "
         "marks are missing.",
-        run=run_interpret,
     ),
     "chart": _Command(
         summary="List one phase per cycle for each constellation in a series.",
@@ -89,7 +85,6 @@ _COMMANDS = {
         "epoch and the gravitational constant, then one constellation of one to twelve celestial bodies "
         'per epoch. Each body, including a void, takes one cycle starting in January: "cat" takes one '
         "phase each in January, February and March. An empty line ends the series.",
-        run=run_chart,
     ),
     "read": _Command(
         summary="Recover the constellation from each chart in a series.",
@@ -97,7 +92,6 @@ _COMMANDS = {
         "epoch and the gravitational constant, then the marked phases of one chart per epoch, starting in "
         "January and separated by commas, such as 24,9,9. Enter ? for an unreadable mark and - for a "
         "missing chart. An empty line shows the observation results.",
-        run=run_read,
     ),
 }
 
@@ -124,11 +118,7 @@ def _launch(arguments: list[str], terminal: Callable[[], TerminalBackend]) -> in
         case ["-h" | "--help"]:
             return _show(_overview())
         case [name] if name in _COMMANDS:
-            with (
-                _TerminationGuard() as termination,
-                ProtectedTerminal(terminal(), cleanup_guard=termination.defer) as protected,
-            ):
-                _COMMANDS[name].run(protected)
+            _run_session(name, terminal)
             return 0
         case [name, "-h" | "--help"] if name in _COMMANDS:
             return _show(_command_help(name, _COMMANDS[name]))
@@ -136,6 +126,24 @@ def _launch(arguments: list[str], terminal: Callable[[], TerminalBackend]) -> in
             return _report(_UNEXPECTED_ARGUMENTS, _LAUNCH_FAILED)
         case _:
             return _report(_UNKNOWN_COMMAND, _LAUNCH_FAILED)
+
+
+def _run_session(name: str, terminal: Callable[[], TerminalBackend]) -> None:
+    run = _session(name)
+    with (
+        _TerminationGuard() as termination,
+        # A signal can arrive before __exit__ runs its first line; closing then still restores the terminal.
+        contextlib.closing(ProtectedTerminal(terminal(), cleanup_guard=termination.defer)) as protected,
+        protected,
+    ):
+        run(protected)
+
+
+def _session(name: str) -> Callable[[ProtectedTerminal], None]:
+    """Load the sessions only here, so a broken dependency affects no help and is reported without a traceback."""
+    from parade.session import run_chart, run_interpret, run_observe, run_read
+
+    return {"observe": run_observe, "interpret": run_interpret, "chart": run_chart, "read": run_read}[name]
 
 
 class _TerminationGuard:
@@ -150,8 +158,15 @@ class _TerminationGuard:
         self._pending_signum: int | None = None
 
     def __enter__(self) -> Self:
-        self._previous = {sig: signal.signal(sig, self._handle) for sig in _GUARDED_SIGNALS}
-        return self
+        try:
+            # A signal arriving partway makes _handle ignore every guarded signal, so save them all first.
+            self._previous = {sig: signal.getsignal(sig) for sig in _GUARDED_SIGNALS}
+            for sig in _GUARDED_SIGNALS:
+                signal.signal(sig, self._handle)
+            return self
+        except BaseException:
+            self._restore_handlers()
+            raise
 
     def __exit__(
         self,
@@ -159,6 +174,13 @@ class _TerminationGuard:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        try:
+            self._restore_handlers()
+        except BaseException:
+            self._restore_handlers()  # _handle interrupted the first attempt and left every guarded signal ignored.
+            raise
+
+    def _restore_handlers(self) -> None:
         for sig, handler in self._previous.items():
             signal.signal(sig, signal.SIG_DFL if handler is None else handler)
 
