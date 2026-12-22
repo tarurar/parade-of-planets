@@ -209,7 +209,10 @@ def _relay(
     replies = terminal.feed(output)
     while replies:
         if select.select([], [controller], [], _POLL_INTERVAL)[1]:
-            replies = replies[os.write(controller, replies) :]
+            try:
+                replies = replies[os.write(controller, replies) :]
+            except OSError:
+                return False
         elif cancelled():
             break
     return True

@@ -997,7 +997,9 @@ class TestReadThatCannotMakeTheTerminalBlockAgain:
         assert ended == status
         assert capsys.readouterr().err == diagnostic
         assert not before & os.O_NONBLOCK
-        assert after == [before, before]
+        # macOS sets the kernel-only FWASWRITTEN bit (0x10000) in F_GETFL after the first write.
+        user_flags = os.O_ACCMODE | os.O_NONBLOCK | os.O_APPEND
+        assert [flags & user_flags for flags in after] == [before & user_flags, before & user_flags]
         assert not terminal.on_alternate_screen
 
 
