@@ -994,16 +994,28 @@ class PosixTerminalBackend:
             if remaining <= 0 or not _accepts_output(self._output_fd, remaining):
                 raise OSError("The terminal stopped accepting output.")
             with contextlib.suppress(BlockingIOError):
-                data = data[os.write(self._output_fd, data) :]
+                written = os.write(self._output_fd, data)
+                if written <= 0:
+                    raise OSError("The terminal refused to accept the observation.")
+                data = data[written:]
 
     def _restore_output(self) -> None:
         """Undo what leaving the alternate screen changed, keeping each step for another attempt until it succeeds."""
+        first_error: BaseException | None = None
         if self._output_was_blocking:
-            os.set_blocking(self._output_fd, True)
-            self._output_was_blocking = False
+            try:
+                os.set_blocking(self._output_fd, True)
+                self._output_was_blocking = False
+            except OSError as error:
+                first_error = error
         if self._original_output is not None:
-            termios.tcsetattr(self._output_fd, termios.TCSANOW, self._original_output)
-            self._original_output = None
+            try:
+                termios.tcsetattr(self._output_fd, termios.TCSANOW, self._original_output)
+                self._original_output = None
+            except termios.error as error:
+                first_error = first_error or error
+        if first_error is not None:
+            raise first_error
 
     def _restore_settings(self, original: list[Any], when: int | None = None) -> None:
         """Restore the settings, keeping them for another attempt until the terminal accepts them."""
