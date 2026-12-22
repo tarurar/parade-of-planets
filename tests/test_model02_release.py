@@ -17,7 +17,6 @@ from argon2.low_level import Type
 from argon2.low_level import hash_secret_raw as real_hash_secret_raw
 
 from parade import model02
-from parade.catalog import CONSTELLATION_CATALOG
 from parade.cli import main
 from parade.constant import normalize_gravitational_constant, normalize_gravitational_constant_text
 from parade.errors import InvalidPhaseError, UnsupportedUnicodeError
@@ -358,7 +357,7 @@ class TestFixedCalendarChecks:
 
         body = interpret_phase(29, 2000, 2, ANOTHER_CONSTANT)
 
-        assert body in CONSTELLATION_CATALOG
+        assert body in set(" abcdefghijklmnopqrstuvwxyz")
         assert len(real_argon2_calls) == 1
         _assert_rfc9106_call(real_argon2_calls[0], 2000, secret=ANOTHER_CONSTANT.encode("utf-8"))
 
