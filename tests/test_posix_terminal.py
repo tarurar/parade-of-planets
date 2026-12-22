@@ -119,7 +119,7 @@ class TestConfirmedSwitch:
 
 def _screen_to_leave(output_fd: int) -> PosixTerminalBackend:
     """A backend that switched screens on a pseudo-terminal that nobody answers or reads."""
-    backend = PosixTerminalBackend(output_fd, output_fd, reply_timeout=0.01)
+    backend = PosixTerminalBackend(output_fd, output_fd, reply_timeout=QUICK_REPLY)
     backend.enter_alternate_screen()
     return backend
 
@@ -225,6 +225,94 @@ class TestLeavingWhileOutputIsPaused:
         assert _shown(controller).count(b"\x1b[?1049l") == 1
         assert termios.tcgetattr(device) == before
         assert os.get_blocking(device)
+
+
+def _stop_output(_controller: int, device: int) -> None:
+    """Pause output as a program would, whatever Ctrl-S does."""
+    termios.tcflow(device, termios.TCOOFF)
+
+
+@contextlib.contextmanager
+def _rescued_output(device: int, *, controller: int | None = None) -> Iterator[None]:
+    """Let output flow again after a while, so code that waits for it fails its test instead of hanging."""
+
+    def resume() -> None:
+        termios.tcflow(device, termios.TCOON)
+        if controller is not None:
+            os.write(controller, b"\x11")  # Ctrl-Q undoes Ctrl-S
+
+    rescue = threading.Timer(3.0, resume)
+    rescue.start()
+    try:
+        yield
+    finally:
+        rescue.cancel()
+        rescue.join()
+
+
+class TestStartingWhileOutputIsPaused:
+    @pytest.mark.parametrize("pause", [_pause_output, _stop_output], ids=["ctrl-s", "stopped-by-a-program"])
+    def test_paused_output_refuses_the_switch_in_time(self, pause):
+        controller, device = pty.openpty()
+        pause(controller, device)
+        before = termios.tcgetattr(device)
+        backend = PosixTerminalBackend(device, device, reply_timeout=QUICK_REPLY)
+
+        with _rescued_output(device, controller=controller):
+            started = time.monotonic()
+            confirmed = backend.enter_alternate_screen()
+            elapsed = time.monotonic() - started
+        after = termios.tcgetattr(device)
+        blocking = os.get_blocking(device)
+        backend.leave_alternate_screen()
+        shown = _shown(controller)
+
+        os.close(device)
+        os.close(controller)
+        assert not confirmed
+        assert elapsed < 1.0
+        assert after == before
+        assert blocking
+        assert shown == b"\x1b[?1049l"
+
+    def test_output_pausing_after_the_switch_refuses_it_in_time(self, monkeypatch):
+        controller, device = pty.openpty()
+        real_tcsetattr = termios.tcsetattr
+        waits: list[int] = []
+
+        def pause_and_record_waiting(fd: int, when: int, settings: list[Any]) -> None:
+            # A Linux pseudo-terminal never waits for its output here, but other terminals do.
+            _stop_output(controller, device)
+            if when != termios.TCSANOW:
+                waits.append(when)
+            real_tcsetattr(fd, when, settings)
+
+        before = termios.tcgetattr(device)
+        backend = PosixTerminalBackend(device, device, reply_timeout=QUICK_REPLY)
+        with _rescued_output(device, controller=controller), monkeypatch.context() as patch:
+            patch.setattr(termios, "tcsetattr", pause_and_record_waiting)
+            started = time.monotonic()
+            confirmed = backend.enter_alternate_screen()
+            elapsed = time.monotonic() - started
+        after = termios.tcgetattr(device)
+        blocking = os.get_blocking(device)
+
+        os.close(device)
+        os.close(controller)
+        assert not confirmed
+        assert elapsed < 1.0
+        assert waits == []
+        assert after == before
+        assert blocking
+
+    def test_report_left_over_from_before_never_confirms_the_switch(self):
+        with TerminalDevice(VirtualTerminal("silent")) as device:
+            device.type(ACTIVE_REPORT + b"\r")
+            waiting = select.select([device.fd], [], [], 2.0)[0]
+            confirmed = _backend(device).enter_alternate_screen()
+
+        assert waiting
+        assert not confirmed
 
 
 def _answer_queries(controller: int, replies: list[bytes | None]) -> None:
@@ -552,7 +640,8 @@ class TestShellInputAfterARefusal:
 
         def echo_returns_after_flush(fd: int, queue: int) -> None:
             real_tcflush(fd, queue)
-            _turn_on(fd, termios.ECHO)
+            if QUERY in terminal.alternate_screen_requests:  # an earlier flush belongs to the startup query
+                _turn_on(fd, termios.ECHO)
 
         with TerminalDevice(terminal) as device:
             monkeypatch.setattr(termios, "tcflush", echo_returns_after_flush)
@@ -1223,6 +1312,49 @@ class TestAlternateScreenDuringTheObservation:
             confirmed = backend.confirm_alternate_screen()
 
         assert not confirmed
+
+    def test_paused_output_is_not_confirmed_in_time(self):
+        with TerminalDevice(VirtualTerminal("supported")) as device:
+            backend = _protected_backend(device)
+            before = termios.tcgetattr(device.fd)
+            with _rescued_output(device.fd):
+                _stop_output(device.fd, device.fd)
+                started = time.monotonic()
+                confirmed = backend.confirm_alternate_screen()
+                elapsed = time.monotonic() - started
+            after = termios.tcgetattr(device.fd)
+            blocking = os.get_blocking(device.fd)
+            termios.tcflow(device.fd, termios.TCOON)
+
+        assert not confirmed
+        assert elapsed < 1.0
+        assert after == before
+        assert blocking
+
+    def test_paused_output_stops_the_session_and_restores_the_terminal(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            before = termios.tcgetattr(device.fd)
+            with (
+                _rescued_output(device.fd),
+                pytest.raises(ProtectionLostError) as raised,
+                ProtectedTerminal(_backend(device)) as protected,
+            ):
+                _stop_output(device.fd, device.fd)
+                started = time.monotonic()
+                protected.write(ENTRY)
+            elapsed = time.monotonic() - started
+            after = termios.tcgetattr(device.fd)
+            blocking = os.get_blocking(device.fd)
+
+        assert str(raised.value) == ALTERNATE_SCREEN_LOST
+        assert elapsed < 1.5
+        assert after == before
+        assert blocking
+        assert not terminal.on_alternate_screen
+        assert terminal.alternate_screen == ""
+        assert terminal.normal_screen == PROMPT
 
     def test_nothing_is_confirmed_without_a_switch(self):
         terminal = VirtualTerminal("supported")
