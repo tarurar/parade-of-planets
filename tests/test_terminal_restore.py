@@ -15,6 +15,7 @@ calculation at most once.
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import os
 import select
@@ -57,6 +58,7 @@ posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX p
 CONSTANT = CAFE_UNDER_STARS
 SENTINEL = "secret sentinel boom"
 TYPEAHEAD = "fictional-typeahead-42"
+FLOOD = b"\rstarling\r" * 736  # 7360 bytes; Linux passes on at most 4095 at a time
 OBSERVATION_CANCELLED = "Observation cancelled.\n"
 UNEXPECTED_FAILURE = "Unexpected failure. The observatory stopped.\n"
 HIDDEN_INPUT_REQUIRED = "Hidden input required. Run this command in a terminal that can hide input.\n"
@@ -1192,14 +1194,26 @@ class TestTypingLeftUnreadAtAPosixTerminal:
     @pytest.mark.skipif(
         sys.platform != "linux", reason="needs a pseudo-terminal that holds back what it cannot pass on"
     )
-    def test_typing_beyond_what_the_terminal_passes_on_never_reaches_the_next_program(self, capsys, monkeypatch):
-        flood = b"\rstarling\r" * 736  # 7360 bytes; Linux passes on at most 4095 at a time
+    @pytest.mark.parametrize("failures", [0, 1], ids=["readable", "one-failed-read"])
+    def test_typing_beyond_what_the_terminal_passes_on_never_reaches_the_next_program(
+        self, capsys, monkeypatch, failures
+    ):
+        real_read = os.read
+        failed = 0
         terminal = VirtualTerminal("supported", normal_screen=SHELL)
 
         with TerminalDevice(terminal) as device:
 
+            def fail_at_first(fd: int, size: int) -> bytes:
+                nonlocal failed
+                if fd == device.fd and failed < failures:
+                    failed += 1
+                    raise OSError(errno.EIO, "Input/output error")
+                return real_read(fd, size)
+
             def flood_and_request_termination(*args: object, **kwargs: object) -> bytes:
-                device.type(flood)
+                device.type(FLOOD)
+                monkeypatch.setattr(os, "read", fail_at_first)
                 assert select.select([device.fd], [], [], 2.0)[0]
                 return _request_termination(b"", 2026)
 
@@ -1210,10 +1224,42 @@ class TestTypingLeftUnreadAtAPosixTerminal:
             lflag = termios.tcgetattr(device.fd)[3]
 
         assert status == 143
+        assert failed == failures
         assert capsys.readouterr().err == OBSERVATION_CANCELLED
         assert unread == b""
         assert lflag & termios.ECHO
         assert terminal.normal_screen == SHELL
+
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="needs a pseudo-terminal that holds back what it cannot pass on"
+    )
+    @pytest.mark.parametrize("screen_lost", [False, True], ids=["screen-held", "screen-lost-too"])
+    def test_typing_held_back_when_echo_returns_never_appears(self, capsys, monkeypatch, screen_lost):
+        terminal = VirtualTerminal("supported", normal_screen=SHELL)
+
+        with TerminalDevice(terminal) as device:
+
+            def flood_and_lose_protection(*args: object, **kwargs: object) -> bytes:
+                device.type(FLOOD)
+                assert select.select([device.fd], [], [], 2.0)[0]
+                if screen_lost:
+                    terminal.lose_alternate_screen()
+                _turn_on(device.fd, termios.ECHO)
+                return CAFE_UNDER_STARS_2026
+
+            monkeypatch.setattr(observatory, "derive_epoch_key", flood_and_lose_protection)
+            device.type_when_shown("Orbital model: ", INTERPRET_TYPED)
+            status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            unread = device.read_input(0.2)
+            lflag = termios.tcgetattr(device.fd)[3]
+
+        assert status == 1
+        assert capsys.readouterr().err == HIDDEN_INPUT_LOST
+        assert unread == b""
+        assert "starling" not in terminal.alternate_screen
+        assert terminal.normal_screen == SHELL
+        assert lflag & termios.ECHO
+        assert lflag & termios.ICANON
 
     def test_typing_after_hidden_input_is_lost_never_reaches_the_next_program(self, capsys):
         terminal = VirtualTerminal("supported")
@@ -1435,6 +1481,43 @@ class TestRealTerminal:
         assert_protected_requests(run.terminal.alternate_screen_requests)
         assert run.lflag & termios.ECHO
         assert run.lflag & termios.ICANON
+        assert _files(workspace) == {}
+
+    @pytest.mark.parametrize(
+        ("command", "entries", "shown"),
+        [
+            pytest.param("chart", CHART_UNTIL_THE_CONSTANT[:-1], "Gravitational constant: ", id="constant-prompt"),
+            pytest.param("read", READ_CAT, RESULTS_FOOTER, id="reading-shown"),
+        ],
+    )
+    def test_ctrl_s_after_flow_control_returns_never_keeps_the_session_waiting(self, tmp_path, command, entries, shown):
+        workspace = _workspace(tmp_path)
+        terminal = VirtualTerminal("supported", normal_screen=SHELL)
+
+        with TerminalSession(
+            [*MODULE_PARADE, command], terminal, cwd=workspace, env=_environment(workspace)
+        ) as session:
+            before = session.input_settings()
+            for prompt, keys in entries:
+                session.wait_for(_shows(prompt))
+                session.type(keys)
+            session.wait_for(_shows(shown))
+            settings = session.input_settings()
+            settings[0] |= termios.IXON
+            settings[3] |= termios.ECHO
+            session.change_input_settings(settings)
+            session.type(f"\x13{TYPEAHEAD}\r")
+            status = session.wait(5.0)
+            after = session.input_settings()
+
+        assert status == 1
+        assert terminal.normal_screen == SHELL + HIDDEN_INPUT_LOST
+        assert not terminal.on_alternate_screen
+        assert_protected_requests(terminal.alternate_screen_requests)
+        assert after == before
+        assert before[0] & termios.IXON
+        assert before[3] & termios.ECHO
+        assert before[3] & termios.ICANON
         assert _files(workspace) == {}
 
     def test_unexpected_failure_restores_the_terminal_without_details(self, tmp_path):

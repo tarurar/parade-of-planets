@@ -644,6 +644,8 @@ class PosixTerminalBackend:
         self._original_input: list[Any] | None = None
         self._flush_pending = False
         self._original_fd_flags: int | None = None
+        self._original_output: list[Any] | None = None
+        self._output_was_blocking = False
         self._unread: bytes | None = None
         self._typed_ahead: deque[int] = deque()
         self._utf8_pending = b""
@@ -668,9 +670,18 @@ class PosixTerminalBackend:
             return False
 
     def leave_alternate_screen(self) -> None:
-        if self._switched:
-            _write_all(self._output_fd, _LEAVE_ALTERNATE_SCREEN)
-            self._switched = False
+        """Return to the previous screen, or fail within a set time if the terminal accepts no output.
+
+        Whatever could not be put back stays pending for another attempt.
+        """
+        try:
+            if self._switched:
+                if not _accepts_output(self._output_fd, 0):
+                    self._resume_output()
+                self._write_in_time(_LEAVE_ALTERNATE_SCREEN)
+                self._switched = False
+        finally:
+            self._restore_output()
 
     def enable_hidden_input(self) -> bool:
         if not os.isatty(self._input_fd):
@@ -731,11 +742,14 @@ class PosixTerminalBackend:
 
         That step discards only what the terminal has ready, and a Linux pseudo-terminal holds back more than
         that. Drain the terminal first, or the rest would arrive, and be echoed, once the settings are back.
+        If hidden input was lost, hide it again before that, or draining itself would echo the rest.
 
         If the terminal refuses, still try each step alone before reporting the refusal. The settings come first,
         so the flush also discards anything typed before they took effect. Flushing stays pending until both
         the settings restoration and the flush have succeeded.
         """
+        if not self.confirm_hidden_input():
+            self._hide_input_again(original)
         self._drain_input()
         try:
             self._restore_settings(original, termios.TCSAFLUSH)
@@ -748,15 +762,26 @@ class PosixTerminalBackend:
                 self._flush_pending = self._original_input is not None
             raise
 
+    def _hide_input_again(self, original: list[Any]) -> None:
+        """Turn echo back off if possible, and let output flow again if Ctrl-S paused it."""
+        with contextlib.suppress(termios.error):
+            termios.tcsetattr(self._input_fd, termios.TCSANOW, _hidden_settings(original))
+        with contextlib.suppress(termios.error):
+            termios.tcflow(self._output_fd, termios.TCOON)
+
     def _drain_input(self) -> None:
-        """Read and discard waiting input until it pauses, for a short time at most. A failure ends it early."""
+        """Read and discard waiting input until it pauses, for a short time at most, trying again after a failure."""
         deadline = time.monotonic() + _DRAIN_TIMEOUT
         wait = 0.0
-        with contextlib.suppress(*_CLEANUP_ERRORS):
-            while time.monotonic() < deadline and select.select([self._input_fd], [], [], wait)[0]:
+        while time.monotonic() < deadline:
+            try:
+                if not select.select([self._input_fd], [], [], wait)[0]:
+                    return
                 if not self._read_nonblocking(_DRAIN_READ_SIZE):
                     return
-                wait = _DRAIN_QUIET
+            except _CLEANUP_ERRORS:
+                time.sleep(_DRAIN_QUIET)
+            wait = _DRAIN_QUIET
 
     def _flush_input(self) -> None:
         """Discard unread typing, which stays pending for another attempt until the terminal accepts it."""
@@ -940,6 +965,46 @@ class PosixTerminalBackend:
         fcntl.fcntl(self._input_fd, fcntl.F_SETFL, self._original_fd_flags)
         self._original_fd_flags = None
 
+    def _resume_output(self) -> None:
+        """Let output that Ctrl-S paused flow again, if possible.
+
+        Linux resumes it only once Ctrl-S no longer pauses output, so that setting is off until ``_restore_output``.
+        """
+        with contextlib.suppress(termios.error):
+            settings = termios.tcgetattr(self._output_fd)
+            iflag, *rest = settings
+            if iflag & termios.IXON:
+                self._original_output = settings
+                termios.tcsetattr(self._output_fd, termios.TCSANOW, [iflag & ~termios.IXON, *rest])
+        with contextlib.suppress(termios.error):
+            termios.tcflow(self._output_fd, termios.TCOON)
+
+    def _write_in_time(self, data: bytes) -> None:
+        """Write all of ``data``, or fail once the terminal has not accepted it within the reply timeout.
+
+        Output can pause again just before a write, so no write may wait. That also affects other programs that
+        share the terminal, so ``_restore_output`` must follow.
+        """
+        deadline = time.monotonic() + _REPLY_TIMEOUT
+        if os.get_blocking(self._output_fd):
+            self._output_was_blocking = True
+            os.set_blocking(self._output_fd, False)
+        while data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not _accepts_output(self._output_fd, remaining):
+                raise OSError("The terminal stopped accepting output.")
+            with contextlib.suppress(BlockingIOError):
+                data = data[os.write(self._output_fd, data) :]
+
+    def _restore_output(self) -> None:
+        """Undo what leaving the alternate screen changed, keeping each step for another attempt until it succeeds."""
+        if self._output_was_blocking:
+            os.set_blocking(self._output_fd, True)
+            self._output_was_blocking = False
+        if self._original_output is not None:
+            termios.tcsetattr(self._output_fd, termios.TCSANOW, self._original_output)
+            self._original_output = None
+
     def _restore_settings(self, original: list[Any], when: int | None = None) -> None:
         """Restore the settings, keeping them for another attempt until the terminal accepts them."""
         termios.tcsetattr(self._input_fd, termios.TCSANOW if when is None else when, original)
@@ -1027,10 +1092,12 @@ def _reply_settings(settings: list[Any]) -> list[Any]:
 def _hidden_settings(settings: list[Any]) -> list[Any]:
     """Keep typing, newlines included, off the screen and pass on each key unchanged. Ctrl-C keeps working.
 
-    Each line shown starts at the left edge, even if the shell had turned that off.
+    Each line shown starts at the left edge, even if the shell had turned that off. Turning that on must not
+    also turn on a leftover setting that changes output to upper case, since it would garble the query.
     """
     iflag, oflag, *rest = _raw_input_settings(settings, _echo_flags())
-    return [iflag, oflag | termios.OPOST | termios.ONLCR, *rest]
+    upper_case = int(getattr(termios, "OLCUC", 0))
+    return [iflag, (oflag | termios.OPOST | termios.ONLCR) & ~upper_case, *rest]
 
 
 def _hidden_input_intact(settings: list[Any]) -> bool:
@@ -1055,6 +1122,11 @@ def _utf8_continuations(lead: int) -> int:
 
 def _remaining(deadline: float | None) -> float | None:
     return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+def _accepts_output(fd: int, timeout: float) -> bool:
+    """Whether the terminal has room for output within ``timeout`` seconds. Paused output has none."""
+    return bool(select.select([], [fd], [], timeout)[1])
 
 
 def _input_state(fd: int) -> Literal["idle", "ready", "hung up"]:

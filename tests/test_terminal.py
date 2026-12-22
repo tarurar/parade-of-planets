@@ -702,8 +702,8 @@ class TestWindowsReadKey:
 
         assert console.unread == "a"
 
-    def test_exhausted_input_reads_as_end_of_file(self):
-        backend = _hidden_console(FakeKernel32())
+    def test_ctrl_d_reads_as_end_of_file(self):
+        backend = _hidden_console(FakeKernel32(typed="\x04"))
 
         assert backend.read_key() == "EOF"
 

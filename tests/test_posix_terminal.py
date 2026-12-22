@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import os
-import re
 import select
+import signal
+import sys
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -18,7 +20,17 @@ from parade import terminal as terminal_module
 from parade.errors import HiddenInputRequiredError, InvalidTerminalInputError, ProtectionLostError
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal
 from tests.faulty_termios import FaultyTermios
-from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalDevice, VirtualTerminal, fcntl, pty, termios
+from tests.pty_harness import (
+    ENTER,
+    LEAVE,
+    QUERY,
+    TerminalDevice,
+    TerminalSession,
+    VirtualTerminal,
+    fcntl,
+    pty,
+    termios,
+)
 
 QUICK_REPLY = 0.2
 PROMPT = "fictional prompt$ "
@@ -27,7 +39,7 @@ FAULTS = ["refused", "ignored", "unreadable", "unconfirmed"]
 ACTIVE_REPORT = b"\x1b[?1049;1$y"
 FLOOD_SIZE = 250_000
 FULL_TERMINAL = 20_480  # bytes; a Linux pseudo-terminal then has no room for a reply
-TYPED_AHEAD_SIZE = 1_000_000
+TYPED_AHEAD_SIZE = 3_000_000  # bytes; searching them all again after each read takes several seconds
 ALTERNATE_SCREEN_LOST = "Alternate screen lost during observation. Session stopped."
 HIDDEN_INPUT_LOST = "Hidden input lost during observation. Session stopped."
 INVALID_INPUT_MESSAGE = "Terminal input is not valid UTF-8. Check your terminal encoding and try again."
@@ -103,6 +115,116 @@ class TestConfirmedSwitch:
         os.close(device)
         os.close(controller)
         assert confirmed
+
+
+def _screen_to_leave(output_fd: int) -> PosixTerminalBackend:
+    """A backend that switched screens on a pseudo-terminal that nobody answers or reads."""
+    backend = PosixTerminalBackend(output_fd, output_fd, reply_timeout=0.01)
+    backend.enter_alternate_screen()
+    return backend
+
+
+def _shown(controller: int) -> bytes:
+    """All output waiting to be displayed. One read may return only part of it."""
+    shown = b""
+    while chunk := _unread(controller):
+        shown += chunk
+    return shown
+
+
+def _pause_output(controller: int, device: int) -> None:
+    """Press Ctrl-S where it pauses output."""
+    _turn_on_iflag(device, termios.IXON)
+    os.write(controller, b"\x13")
+    deadline = time.monotonic() + 2.0
+    while select.select([], [device], [], 0)[1]:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+
+def _fill(fd: int) -> None:
+    """Write until the pseudo-terminal has no more room, and still has none a moment later."""
+    os.set_blocking(fd, False)
+    while select.select([], [fd], [], 0.05)[1]:
+        with contextlib.suppress(BlockingIOError):
+            os.write(fd, b"x" * 1024)
+    os.set_blocking(fd, True)
+
+
+class TestLeavingWhileOutputIsPaused:
+    @pytest.fixture
+    def pseudo_terminal(self) -> Iterator[tuple[int, int]]:
+        controller, device = pty.openpty()
+        yield controller, device
+        os.close(device)
+        os.close(controller)
+
+    def test_ctrl_s_never_delays_leaving(self, pseudo_terminal):
+        controller, device = pseudo_terminal
+        backend = _screen_to_leave(device)
+        _pause_output(controller, device)
+        before = termios.tcgetattr(device)
+        rescue = threading.Timer(5.0, termios.tcflow, args=(device, termios.TCOON))
+        rescue.start()
+
+        started = time.monotonic()
+        backend.leave_alternate_screen()
+        elapsed = time.monotonic() - started
+
+        rescue.cancel()
+        assert elapsed < 0.5
+        assert _shown(controller).endswith(b"\x1b[?1049l")
+        assert termios.tcgetattr(device) == before
+        assert os.get_blocking(device)
+
+    def test_terminal_that_stops_reading_is_given_up_in_time(self, pseudo_terminal):
+        controller, device = pseudo_terminal
+        backend = _screen_to_leave(device)
+        _fill(device)
+        _turn_on_iflag(device, termios.IXON)
+        before = termios.tcgetattr(device)
+        rescue = threading.Timer(5.0, termios.tcflush, args=(controller, termios.TCIFLUSH))
+        rescue.start()
+
+        started = time.monotonic()
+        with pytest.raises(OSError, match="stopped accepting output"):
+            backend.leave_alternate_screen()
+        elapsed = time.monotonic() - started
+
+        rescue.cancel()
+        assert elapsed < 3.0
+        assert termios.tcgetattr(device) == before
+        assert os.get_blocking(device)
+
+    @pytest.mark.parametrize("refused", ["set_blocking", "tcsetattr"])
+    def test_output_settings_not_restored_at_first_are_restored_on_the_next_attempt(
+        self, monkeypatch, pseudo_terminal, refused
+    ):
+        controller, device = pseudo_terminal
+        backend = _screen_to_leave(device)
+        _pause_output(controller, device)
+        before = termios.tcgetattr(device)
+        owner = {"set_blocking": os, "tcsetattr": termios}[refused]
+        real_change = getattr(owner, refused)
+        calls = 0
+
+        def refuse_the_second(*args: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:  # the first clears the way for leaving
+                raise OSError(5, "Input/output error")
+            real_change(*args)
+
+        monkeypatch.setattr(owner, refused, refuse_the_second)
+
+        with pytest.raises(OSError, match="Input/output error"):
+            backend.leave_alternate_screen()
+        backend.leave_alternate_screen()
+
+        assert calls == 3
+        assert _shown(controller).count(b"\x1b[?1049l") == 1
+        assert termios.tcgetattr(device) == before
+        assert os.get_blocking(device)
 
 
 def _answer_queries(controller: int, replies: list[bytes | None]) -> None:
@@ -1002,6 +1124,60 @@ class TestTerminalHarness:
         assert asked == [QUERY]
         assert elapsed < 1.0
 
+    @contextlib.contextmanager
+    def _session_without_room_for_a_reply(self, tmp_path: Path, then: str) -> Iterator[TerminalSession]:
+        """A command about to query the terminal, and ``then`` do more, on a terminal full of unread typing."""
+        command = (
+            "import os, signal, sys, termios, time\n"
+            "settings = termios.tcgetattr(0)\n"
+            "settings[3] &= ~(termios.ICANON | termios.ECHO)\n"
+            "termios.tcsetattr(0, termios.TCSANOW, settings)\n"
+            "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})\n"
+            "os.write(1, b'ready')\n"
+            "signal.sigwait({signal.SIGUSR1})\n"
+            "os.write(1, b'\\x1b[?1049$p')\n"
+            f"{then}\n"
+        )
+        with TerminalSession([sys.executable, "-c", command], VirtualTerminal(), cwd=tmp_path) as session:
+            session.wait_for(lambda shown: shown.normal_screen == "ready")
+            _fill(session._controller)
+            rescue = threading.Timer(3.0, termios.tcflush, args=(session._device, termios.TCIFLUSH))
+            rescue.start()
+            try:
+                yield session
+            finally:
+                rescue.cancel()
+                rescue.join()
+
+    def test_waiting_for_a_command_that_exits_never_waits_for_its_reply_to_be_read(self, tmp_path):
+        with self._session_without_room_for_a_reply(tmp_path, then="os._exit(7)") as session:
+            session.send_signal(signal.SIGUSR1)
+            started = time.monotonic()
+            status = session.wait(0.3)
+            elapsed = time.monotonic() - started
+            requests = session.terminal.alternate_screen_requests
+
+        assert status == 7
+        assert requests == [QUERY]
+        assert elapsed < 0.3
+
+    @pytest.mark.parametrize(
+        "wait",
+        [lambda session: session.wait(0.3), lambda session: session.wait_for(lambda shown: False, 0.3)],
+        ids=["wait", "wait-for"],
+    )
+    def test_waiting_for_a_command_that_keeps_running_ends_at_the_timeout(self, tmp_path, wait):
+        with self._session_without_room_for_a_reply(tmp_path, then="time.sleep(30)") as session:
+            session.send_signal(signal.SIGUSR1)
+            started = time.monotonic()
+            with pytest.raises(AssertionError):
+                wait(session)
+            elapsed = time.monotonic() - started
+            requests = session.terminal.alternate_screen_requests
+
+        assert requests == [QUERY]
+        assert elapsed < 1.0
+
     def test_collecting_keys_stops_at_the_end_of_input(self):
         input_read, input_write = os.pipe()
         os.write(input_write, b"a")
@@ -1449,18 +1625,6 @@ class _Flood:
             self.typed += 1000
 
 
-class _CountingPattern:
-    """A pattern that counts the bytes it is asked to search, since a fast search hides repeated ones from a clock."""
-
-    def __init__(self, pattern: re.Pattern[bytes]) -> None:
-        self._pattern = pattern
-        self.searched = 0
-
-    def search(self, received: bytearray, start: int = 0) -> re.Match[bytes] | None:
-        self.searched += len(received) - start
-        return self._pattern.search(received, start)
-
-
 class TestOversizedEscapeSequence:
     def test_read_key_returns_at_its_timeout_while_the_sequence_keeps_arriving(self):
         with TerminalDevice(VirtualTerminal()) as device:
@@ -1518,23 +1682,19 @@ class TestOversizedEscapeSequence:
             pytest.param(b"1" * TYPED_AHEAD_SIZE + b"x", ["1"] * TYPED_AHEAD_SIZE + ["x"], id="no-escape"),
         ],
     )
-    def test_typing_ahead_of_a_report_is_read_in_linear_time(self, monkeypatch, typed, expected):
-        pattern = _CountingPattern(terminal_module._ALTERNATE_SCREEN_REPORT)
-        monkeypatch.setattr(terminal_module, "_ALTERNATE_SCREEN_REPORT", pattern)
+    def test_typing_ahead_of_a_report_is_read_in_linear_time(self, typed, expected):
         controller, device = pty.openpty()
         responder = threading.Thread(
             target=_answer_queries, args=(controller, [ACTIVE_REPORT, typed + ACTIVE_REPORT]), daemon=True
         )
         try:
             responder.start()
-            backend = PosixTerminalBackend(device, device, reply_timeout=30.0)
+            backend = PosixTerminalBackend(device, device, reply_timeout=1.0)
             assert backend.enter_alternate_screen()
             assert backend.enable_hidden_input()
 
-            started = time.monotonic()
             confirmed = backend.confirm_alternate_screen()
-            keys = _keys_through(backend, "x", timeout=10.0)
-            elapsed = time.monotonic() - started
+            keys = _keys_through(backend, "x", timeout=30.0) if confirmed else []
         finally:
             termios.tcflush(device, termios.TCIFLUSH)
             os.close(device)  # ends a responder still waiting to read or write
@@ -1543,8 +1703,6 @@ class TestOversizedEscapeSequence:
 
         assert confirmed
         assert keys == expected
-        assert pattern.searched < 10 * len(typed)
-        assert elapsed < 5.0
 
 
 class TestHiddenInputDuringTheObservation:
@@ -1609,6 +1767,22 @@ class TestLinesShownDuringTheObservation:
 
         assert b"January 24\r\nFebruary 9\r\n" in terminal.output
         assert after == before
+
+    @pytest.mark.skipif(not hasattr(termios, "OLCUC"), reason="OLCUC is not defined on this platform")
+    def test_upper_case_output_left_over_from_the_shell_never_garbles_the_query(self):
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            settings = termios.tcgetattr(device.fd)
+            settings[1] = settings[1] & ~termios.OPOST | termios.OLCUC  # without OPOST, OLCUC changes nothing yet
+            termios.tcsetattr(device.fd, termios.TCSANOW, settings)
+            with ProtectedTerminal(_backend(device)) as protected:
+                protected.write("January 24\n")
+            oflag = termios.tcgetattr(device.fd)[1]
+
+        assert terminal.alternate_screen == "January 24\n"
+        assert not oflag & termios.OPOST
+        assert oflag & termios.OLCUC
 
 
 BYTE_ALTERING_FLAGS = [

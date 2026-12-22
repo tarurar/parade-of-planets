@@ -311,14 +311,14 @@ class TerminalSession:
         deadline = time.monotonic() + timeout
         while not condition(self.terminal):
             if self._process.poll() is not None:
-                self._drain_output()
+                self._drain_output(deadline)
                 if condition(self.terminal):
                     return
                 raise AssertionError("The terminal never reached the expected state.")
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not self._open:
                 raise AssertionError("The terminal never reached the expected state.")
-            self._open = _relay(self._controller, self.terminal, min(remaining, _POLL_INTERVAL))
+            self._relay_output(remaining, deadline)
 
     def wait(self, timeout: float = 30.0) -> int:
         """Display output until the command exits and return its exit status."""
@@ -327,8 +327,8 @@ class TerminalSession:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise AssertionError("The command did not finish in time.")
-            self._open = _relay(self._controller, self.terminal, min(remaining, _POLL_INTERVAL))
-        self._drain_output()
+            self._relay_output(remaining, deadline)
+        self._drain_output(deadline)
         return self._process.wait(max(deadline - time.monotonic(), 0))
 
     def close(self) -> None:
@@ -342,9 +342,18 @@ class TerminalSession:
         os.close(self._device)
         os.close(self._controller)
 
-    def _drain_output(self) -> None:
+    def _drain_output(self, deadline: float) -> None:
         while self._open and select.select([self._controller], [], [], 0)[0]:
-            self._open = _relay(self._controller, self.terminal, 0)
+            self._relay_output(0, deadline)
+
+    def _relay_output(self, timeout: float, deadline: float) -> None:
+        """Pass on one read of output, giving up on a reply without room at ``deadline`` or once the command exits."""
+        self._open = _relay(
+            self._controller,
+            self.terminal,
+            min(timeout, _POLL_INTERVAL),
+            cancelled=lambda: self._process.poll() is not None or time.monotonic() >= deadline,
+        )
 
 
 def run_in_terminal(argv: Sequence[str], terminal: VirtualTerminal, **options: Any) -> int:
