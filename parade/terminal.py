@@ -671,8 +671,7 @@ class PosixTerminalBackend:
         if not self._switched:
             return False
         try:
-            self._write_bounded(_QUERY_ALTERNATE_SCREEN)
-            return self._read_report(keep_typed=True) in _ALTERNATE_SCREEN_ACTIVE
+            return self._ask_alternate_screen(keep_typed=True)
         except OSError:
             return False
 
@@ -683,8 +682,7 @@ class PosixTerminalBackend:
         """
         try:
             if self._switched:
-                if not _accepts_output(self._output_fd, 0):
-                    self._resume_output()
+                self._resume_output()
                 self._write_in_time(_LEAVE_ALTERNATE_SCREEN)
                 self._switched = False
         finally:
@@ -751,6 +749,7 @@ class PosixTerminalBackend:
         that. Drain the terminal first, or the rest would arrive, and be echoed, once the settings are back.
         If hidden input was lost, hide it again before that, or draining itself would echo the rest. If it cannot
         be hidden again, flush instead: unlike the restoration, that also discards what the terminal holds back.
+        Then let output flow again if it was paused, because macOS waits for it before that step.
 
         If the terminal refuses, still try each step alone before reporting the refusal. The settings come first,
         so the flush also discards anything typed before they took effect. Flushing stays pending until both
@@ -761,6 +760,8 @@ class PosixTerminalBackend:
         else:
             with contextlib.suppress(termios.error):
                 termios.tcflush(self._input_fd, termios.TCIFLUSH)
+        with contextlib.suppress(termios.error):
+            termios.tcflow(self._output_fd, termios.TCOON)
         try:
             self._restore_settings(original, termios.TCSAFLUSH)
             self._flush_pending = False
@@ -773,13 +774,11 @@ class PosixTerminalBackend:
             raise
 
     def _hide_input_again(self, original: list[Any]) -> bool:
-        """Turn echo back off, and once that is confirmed let output flow again if Ctrl-S paused it."""
+        """Turn echo back off and report whether that is confirmed."""
         for _ in range(_HIDE_ATTEMPTS):
             with contextlib.suppress(termios.error):
                 termios.tcsetattr(self._input_fd, termios.TCSANOW, _hidden_settings(original))
                 if _echo_off(termios.tcgetattr(self._input_fd)):
-                    with contextlib.suppress(termios.error):
-                        termios.tcflow(self._output_fd, termios.TCOON)
                     return True
         return False
 
@@ -989,16 +988,19 @@ class PosixTerminalBackend:
         self._original_fd_flags = None
 
     def _resume_output(self) -> None:
-        """Let output that Ctrl-S paused flow again, if possible.
+        """Let output that was paused flow again, if possible.
 
-        Linux resumes it only once Ctrl-S no longer pauses output, so that setting is off until ``_restore_output``.
+        Always ask for that, since macOS reports room for output even while it is paused. Linux reports none, and
+        resumes what Ctrl-S paused only once Ctrl-S no longer pauses output, so that setting is then off until
+        ``_restore_output``.
         """
-        with contextlib.suppress(termios.error):
-            settings = termios.tcgetattr(self._output_fd)
-            iflag, *rest = settings
-            if iflag & termios.IXON:
-                self._original_output = settings
-                termios.tcsetattr(self._output_fd, termios.TCSANOW, [iflag & ~termios.IXON, *rest])
+        if not _accepts_output(self._output_fd, 0):
+            with contextlib.suppress(termios.error):
+                settings = termios.tcgetattr(self._output_fd)
+                iflag, *rest = settings
+                if iflag & termios.IXON:
+                    self._original_output = settings
+                    termios.tcsetattr(self._output_fd, termios.TCSANOW, [iflag & ~termios.IXON, *rest])
         with contextlib.suppress(termios.error):
             termios.tcflow(self._output_fd, termios.TCOON)
 
@@ -1097,11 +1099,22 @@ class PosixTerminalBackend:
             # typing and any stale report that could pass for the answer.
             termios.tcsetattr(self._input_fd, termios.TCSANOW, _reply_settings(settings))
             termios.tcflush(self._input_fd, termios.TCIFLUSH)
-            self._write_bounded(_QUERY_ALTERNATE_SCREEN)
-            report = self._read_report(keep_typed=False)
+            return self._ask_alternate_screen(keep_typed=False)
         finally:
             termios.tcsetattr(self._input_fd, termios.TCSANOW, settings)
             self._startup_input = None
+
+    def _ask_alternate_screen(self, *, keep_typed: bool) -> bool:
+        """Query the terminal and discard whatever it has not taken if it never answers.
+
+        macOS keeps output written while it is paused. Once resumed, it would show an entry or reading after the
+        session, and the answer to the query would reach the next program.
+        """
+        self._write_bounded(_QUERY_ALTERNATE_SCREEN)
+        report = self._read_report(keep_typed=keep_typed)
+        if report is None:
+            with contextlib.suppress(termios.error):
+                termios.tcflush(self._output_fd, termios.TCOFLUSH)
         return report in _ALTERNATE_SCREEN_ACTIVE
 
     def _read_report(self, *, keep_typed: bool) -> int | None:

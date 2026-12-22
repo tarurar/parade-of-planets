@@ -434,10 +434,10 @@ class TestFailedRestoration:
         terminal = VirtualTerminal("supported")
 
         with TerminalDevice(terminal) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             device.type_when_shown("Orbital model: ", f"{INTERPRET_TYPED}{ending}{TYPEAHEAD}\r")
             ended = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
             unread = device.read_input(0.2)
 
         assert refused == failures
@@ -520,7 +520,7 @@ class TestFailedRestoration:
                 first=(lambda: _turn_on(device.fd, termios.ECHO)) if echo_returns else None,
             )
             ended = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
             unread = device.read_input(0.2)
 
         assert ended == status
@@ -890,10 +890,10 @@ class TestCtrlCBetweenProtectionAndCleanup:
         terminal = VirtualTerminal("supported")
 
         with TerminalDevice(terminal) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             with _sigint_at(ProtectedTerminal.__enter__, line, after=ProtectedTerminal._protect):
                 status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert status == 130
         assert capsys.readouterr().err == OBSERVATION_CANCELLED
@@ -915,11 +915,11 @@ class TestCtrlCBetweenProtectionAndCleanup:
         terminal = VirtualTerminal("supported")
 
         with TerminalDevice(terminal) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             device.type_when_shown("Orbital model: ", f"{INTERPRET_TYPED}\r")
             with _sigint_at(function, line):
                 status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert status == 130
         assert capsys.readouterr().err == OBSERVATION_CANCELLED
@@ -939,11 +939,11 @@ class TestCtrlCWhileTheGuardIsLeft:
         terminal = VirtualTerminal("supported")
 
         with TerminalDevice(terminal) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             device.type_when_shown("Orbital model: ", f"{INTERPRET_TYPED}\r")
             with _sigint_at(_TerminationGuard.__exit__, line):
                 status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert status == 130
         assert capsys.readouterr().err == OBSERVATION_CANCELLED
@@ -1035,10 +1035,10 @@ class TestInterruptedRefusalOfHiddenInput:
         terminal = VirtualTerminal("supported")
 
         with TerminalDevice(terminal) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             monkeypatch.setattr(termios, "tcsetattr", keep_echo_and_disturb_restoration)
             ended = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert disturbances == 1
         assert ended == status

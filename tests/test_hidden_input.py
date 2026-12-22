@@ -82,10 +82,10 @@ class TestPosixTerminal:
         terminal = VirtualTerminal("supported", normal_screen=SHELL)
 
         with TerminalDevice(terminal) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             with FaultyTermios(fault, armed=_once_confirmed(terminal)):
                 status = main([command], terminal=_observe_on(_posix_terminal(device)))
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert status != 0
         assert capsys.readouterr().err == HIDDEN_INPUT_REQUIRED
@@ -112,10 +112,10 @@ class TestPosixTerminal:
         terminal = VirtualTerminal("ignored", normal_screen=SHELL)
 
         with TerminalDevice(terminal) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             with FaultyTermios("refused", armed=_once_confirmed(terminal)):
                 status = main([command], terminal=_observe_on(_posix_terminal(device)))
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert status != 0
         assert capsys.readouterr().err == ALTERNATE_SCREEN_REQUIRED
@@ -127,10 +127,10 @@ class TestPosixTerminal:
         terminal = VirtualTerminal("supported", normal_screen=SHELL)
 
         with TerminalDevice(terminal) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             device.type_when_shown(FIRST_PROMPT, "\x04")
             status = main([command], terminal=_observe_on(_posix_terminal(device)))
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert status == 130
         assert capsys.readouterr().err == OBSERVATION_CANCELLED
@@ -158,10 +158,10 @@ class TestPosixTerminal:
         terminal = VirtualTerminal("supported", normal_screen=SHELL)
 
         with TerminalDevice(terminal) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             with ProtectedTerminal(_posix_terminal(device)):
                 pass
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert after == before
         assert after[3] & termios.ECHO

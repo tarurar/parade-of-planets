@@ -176,6 +176,16 @@ def _open_pty(columns: int, rows: int) -> tuple[int, int]:
     return controller, device
 
 
+def input_settings(fd: int) -> list[Any]:
+    """The terminal's input settings, without the mark macOS sets while it has typing to process again.
+
+    macOS sets PENDIN itself whenever line buffering returns and clears it on the next read, so it is not a setting.
+    """
+    settings = termios.tcgetattr(fd)
+    settings[3] &= ~termios.PENDIN
+    return settings
+
+
 def _never() -> bool:
     return False
 
@@ -299,8 +309,11 @@ class TerminalSession:
         self._process.send_signal(signum)
 
     def input_settings(self) -> list[Any]:
-        """The pseudo-terminal's current input settings, as the command would read them."""
-        return termios.tcgetattr(self._device)
+        """The pseudo-terminal's current input settings, as the command would read them.
+
+        They are read from the controlling end, since macOS revokes the device once the command exits.
+        """
+        return input_settings(self._controller)
 
     def change_input_settings(self, settings: list[Any]) -> None:
         """Replace the pseudo-terminal's input settings from outside the command, as ``stty`` would."""
@@ -389,6 +402,10 @@ class TerminalDevice:
                 thread.join(0.01)
         os.close(self.fd)
         os.close(self._controller)
+
+    def input_settings(self) -> list[Any]:
+        """The pseudo-terminal's current input settings."""
+        return input_settings(self.fd)
 
     def type(self, keys: str | bytes) -> None:
         """Send keystrokes as the observer would type them, or raw bytes as a terminal might."""

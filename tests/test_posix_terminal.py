@@ -28,6 +28,7 @@ from tests.pty_harness import (
     TerminalSession,
     VirtualTerminal,
     fcntl,
+    input_settings,
     pty,
     termios,
 )
@@ -42,6 +43,9 @@ FULL_TERMINAL = 20_480  # bytes; a Linux pseudo-terminal then has no room for a 
 TYPED_AHEAD_SIZE = 3_000_000  # bytes; searching them all again after each read takes several seconds
 ALTERNATE_SCREEN_LOST = "Alternate screen lost during observation. Session stopped."
 HIDDEN_INPUT_LOST = "Hidden input lost during observation. Session stopped."
+refuses_paused_output = pytest.mark.skipif(
+    sys.platform != "linux", reason="needs a pseudo-terminal that refuses output while it is paused; macOS keeps it"
+)
 INVALID_INPUT_MESSAGE = "Terminal input is not valid UTF-8. Check your terminal encoding and try again."
 
 
@@ -90,11 +94,11 @@ class TestConfirmedSwitch:
     @pytest.mark.parametrize("mode", ["supported", "silent"])
     def test_input_settings_are_restored_after_the_query(self, mode):
         with TerminalDevice(VirtualTerminal(mode)) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
 
             _backend(device).enter_alternate_screen()
 
-            assert termios.tcgetattr(device.fd) == before
+            assert device.input_settings() == before
 
     def test_permanently_set_mode_counts_as_confirmed(self):
         terminal = VirtualTerminal("supported", report=b"\x1b[?1049;3$y")
@@ -133,11 +137,11 @@ def _shown(controller: int) -> bytes:
 
 
 def _pause_output(controller: int, device: int) -> None:
-    """Press Ctrl-S where it pauses output."""
+    """Press Ctrl-S where it pauses output. Linux applies it a moment later, but macOS at once and out of sight."""
     _turn_on_iflag(device, termios.IXON)
     os.write(controller, b"\x13")
     deadline = time.monotonic() + 2.0
-    while select.select([], [device], [], 0)[1]:
+    while sys.platform == "linux" and select.select([], [device], [], 0)[1]:
         assert time.monotonic() < deadline
         time.sleep(0.005)
 
@@ -163,7 +167,7 @@ class TestLeavingWhileOutputIsPaused:
         controller, device = pseudo_terminal
         backend = _screen_to_leave(device)
         _pause_output(controller, device)
-        before = termios.tcgetattr(device)
+        before = input_settings(device)
         rescue = threading.Timer(5.0, termios.tcflow, args=(device, termios.TCOON))
         rescue.start()
 
@@ -174,15 +178,27 @@ class TestLeavingWhileOutputIsPaused:
         rescue.cancel()
         assert elapsed < 0.5
         assert _shown(controller).endswith(b"\x1b[?1049l")
-        assert termios.tcgetattr(device) == before
+        assert input_settings(device) == before
         assert os.get_blocking(device)
+
+    def test_output_is_resumed_even_if_the_terminal_reports_room_while_it_is_paused(self, monkeypatch, pseudo_terminal):
+        controller, device = pseudo_terminal
+        backend = _screen_to_leave(device)
+        _stop_output(controller, device)
+        before = input_settings(device)
+        monkeypatch.setattr(terminal_module, "_accepts_output", lambda fd, timeout: True)  # as macOS does
+
+        backend.leave_alternate_screen()
+
+        assert _shown(controller).endswith(b"\x1b[?1049l")
+        assert input_settings(device) == before
 
     def test_terminal_that_stops_reading_is_given_up_in_time(self, pseudo_terminal):
         controller, device = pseudo_terminal
         backend = _screen_to_leave(device)
         _fill(device)
         _turn_on_iflag(device, termios.IXON)
-        before = termios.tcgetattr(device)
+        before = input_settings(device)
         rescue = threading.Timer(5.0, termios.tcflush, args=(controller, termios.TCIFLUSH))
         rescue.start()
 
@@ -193,17 +209,17 @@ class TestLeavingWhileOutputIsPaused:
 
         rescue.cancel()
         assert elapsed < 3.0
-        assert termios.tcgetattr(device) == before
+        assert input_settings(device) == before
         assert os.get_blocking(device)
 
-    @pytest.mark.parametrize("refused", ["set_blocking", "tcsetattr"])
+    @pytest.mark.parametrize("refused", ["set_blocking", pytest.param("tcsetattr", marks=refuses_paused_output)])
     def test_output_settings_not_restored_at_first_are_restored_on_the_next_attempt(
         self, monkeypatch, pseudo_terminal, refused
     ):
         controller, device = pseudo_terminal
         backend = _screen_to_leave(device)
         _pause_output(controller, device)
-        before = termios.tcgetattr(device)
+        before = input_settings(device)
         owner = {"set_blocking": os, "tcsetattr": termios}[refused]
         real_change = getattr(owner, refused)
         calls = 0
@@ -223,7 +239,7 @@ class TestLeavingWhileOutputIsPaused:
 
         assert calls == 3
         assert _shown(controller).count(b"\x1b[?1049l") == 1
-        assert termios.tcgetattr(device) == before
+        assert input_settings(device) == before
         assert os.get_blocking(device)
 
 
@@ -255,14 +271,14 @@ class TestStartingWhileOutputIsPaused:
     def test_paused_output_refuses_the_switch_in_time(self, pause):
         controller, device = pty.openpty()
         pause(controller, device)
-        before = termios.tcgetattr(device)
+        before = input_settings(device)
         backend = PosixTerminalBackend(device, device, reply_timeout=QUICK_REPLY)
 
         with _rescued_output(device, controller=controller):
             started = time.monotonic()
             confirmed = backend.enter_alternate_screen()
             elapsed = time.monotonic() - started
-        after = termios.tcgetattr(device)
+        after = input_settings(device)
         blocking = os.get_blocking(device)
         backend.leave_alternate_screen()
         shown = _shown(controller)
@@ -274,6 +290,21 @@ class TestStartingWhileOutputIsPaused:
         assert after == before
         assert blocking
         assert shown == b"\x1b[?1049l"
+
+    @pytest.mark.parametrize(("mode", "discards"), [("silent", 1), ("supported", 0)])
+    def test_only_an_unanswered_query_discards_output_not_yet_taken(self, monkeypatch, mode, discards):
+        real_tcflush = termios.tcflush
+        flushed: list[int] = []
+
+        def record_flush(fd: int, queue: int) -> None:
+            flushed.append(queue)
+            real_tcflush(fd, queue)
+
+        with TerminalDevice(VirtualTerminal(mode)) as device:
+            monkeypatch.setattr(termios, "tcflush", record_flush)
+            _backend(device).enter_alternate_screen()
+
+        assert flushed.count(termios.TCOFLUSH) == discards
 
     def test_output_pausing_after_the_switch_refuses_it_in_time(self, monkeypatch):
         controller, device = pty.openpty()
@@ -287,14 +318,14 @@ class TestStartingWhileOutputIsPaused:
                 waits.append(when)
             real_tcsetattr(fd, when, settings)
 
-        before = termios.tcgetattr(device)
+        before = input_settings(device)
         backend = PosixTerminalBackend(device, device, reply_timeout=QUICK_REPLY)
         with _rescued_output(device, controller=controller), monkeypatch.context() as patch:
             patch.setattr(termios, "tcsetattr", pause_and_record_waiting)
             started = time.monotonic()
             confirmed = backend.enter_alternate_screen()
             elapsed = time.monotonic() - started
-        after = termios.tcgetattr(device)
+        after = input_settings(device)
         blocking = os.get_blocking(device)
 
         os.close(device)
@@ -492,19 +523,19 @@ class TestConfirmedHiddenInput:
 
     def test_restoring_brings_back_the_original_settings(self):
         with TerminalDevice(VirtualTerminal()) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             backend = _backend(device)
             backend.enable_hidden_input()
             backend.restore_input()
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert after == before
 
     def test_restoring_without_hiding_changes_nothing(self):
         with TerminalDevice(VirtualTerminal()) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             _backend(device).restore_input()
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert after == before
 
@@ -513,10 +544,10 @@ class TestUnavailableHiddenInput:
     @pytest.mark.parametrize("fault", FAULTS)
     def test_terminal_that_cannot_hide_input_is_refused_and_left_as_it_was(self, fault):
         with TerminalDevice(VirtualTerminal()) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             with FaultyTermios(fault):
                 confirmed = _backend(device).enable_hidden_input()
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert not confirmed
         assert after == before
@@ -524,10 +555,10 @@ class TestUnavailableHiddenInput:
     def test_terminal_that_keeps_echoing_newlines_is_refused(self):
         with TerminalDevice(VirtualTerminal()) as device:
             _echo_newlines(device.fd)
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             with FaultyTermios("ignored", flag=termios.ECHONL):
                 confirmed = _backend(device).enable_hidden_input()
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert not confirmed
         assert after == before
@@ -587,15 +618,15 @@ class TestShellInputAfterARefusal:
             real_tcsetattr(fd, when, settings)
 
         with TerminalDevice(VirtualTerminal()) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             backend = _backend(device)
             device.type("ls\r")
             waiting = select.select([device.fd], [], [], 2.0)[0]
             monkeypatch.setattr(termios, "tcsetattr", keep_echo_and_refuse_first_restoration)
             confirmed = backend.enable_hidden_input()
-            unrestored = termios.tcgetattr(device.fd)
+            unrestored = device.input_settings()
             backend.restore_input()
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
             unread = device.read_input(0.2)
 
         assert waiting
@@ -620,13 +651,13 @@ class TestShellInputAfterARefusal:
 
     def test_shell_input_survives_a_refused_flush(self, monkeypatch):
         with TerminalDevice(VirtualTerminal()) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             device.type("ls\r")
             waiting = select.select([device.fd], [], [], 2.0)[0]
             with monkeypatch.context() as patch:
                 patch.setattr(termios, "tcflush", _refuse)
                 confirmed = _backend(device).enable_hidden_input()
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
             unread = device.read_input(0.2)
 
         assert waiting
@@ -831,7 +862,9 @@ class TestReadKey:
         assert first is None
         assert second == "é"
 
-    def test_delayed_csi_sequence_respects_poll_timeout_and_preserves_arrow_and_text(self):
+    def test_delayed_csi_sequence_respects_poll_timeout_and_preserves_arrow_and_text(self, monkeypatch):
+        monkeypatch.setattr(terminal_module, "_KEY_TIMEOUT", 2.0)  # far beyond any delay on a busy computer
+
         with TerminalDevice(VirtualTerminal()) as device:
             backend = _hidden_backend(device)
 
@@ -849,16 +882,18 @@ class TestReadKey:
             rest = "".join(_read_keys(backend, len("café under stars")))
 
         assert (first, second, third) == (None, None, "UP")
-        assert first_elapsed < 0.09
-        assert second_elapsed < 0.09
+        assert first_elapsed < 1.0
+        assert second_elapsed < 1.0
         assert rest == "café under stars"
 
-    def test_expired_bare_escape_leaves_later_ss3_bytes_as_text(self):
+    def test_expired_bare_escape_leaves_later_ss3_bytes_as_text(self, monkeypatch):
+        monkeypatch.setattr(terminal_module, "_KEY_TIMEOUT", 1.0)  # far beyond any delay on a busy computer
+
         with TerminalDevice(VirtualTerminal()) as device:
             backend = _hidden_backend(device)
             device.type(b"\x1b")
             first = backend.read_key(timeout=0.05)
-            time.sleep(0.14)
+            time.sleep(1.1)
             device.type(b"OA")
             read = [backend.read_key(timeout=0.05) for _ in range(3)]
 
@@ -995,6 +1030,7 @@ class TestWrite:
 
         assert terminal.alternate_screen_requests == [ENTER, QUERY, QUERY, LEAVE]
 
+    @refuses_paused_output
     def test_paused_output_that_resumes_after_screen_loss_never_shows_the_reading(self, monkeypatch):
         terminal = VirtualTerminal("supported", normal_screen=PROMPT)
 
@@ -1024,6 +1060,21 @@ class TestWrite:
         assert "cat" not in terminal.alternate_screen
         assert terminal.normal_screen == PROMPT
 
+    def test_reading_written_while_output_is_paused_never_appears_once_the_session_stops(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            backend = _backend(device)
+            with pytest.raises((ProtectionLostError, OSError)), ProtectedTerminal(backend) as protected:
+                _stop_output(device.fd, device.fd)
+                backend.write('Epoch 2026    "cat"')  # Linux refuses it, but macOS keeps it to show later
+                protected.verify_protections()
+            termios.tcflow(device.fd, termios.TCOON)
+
+        assert "cat" not in terminal.alternate_screen
+        assert terminal.normal_screen == PROMPT
+
+    @refuses_paused_output
     def test_paused_output_stops_a_write_within_reply_timeout(self):
         terminal = VirtualTerminal("supported", normal_screen=PROMPT)
 
@@ -1043,6 +1094,7 @@ class TestWrite:
         assert "cat" not in terminal.alternate_screen
         assert terminal.normal_screen == PROMPT
 
+    @refuses_paused_output
     def test_paused_output_that_resumes_after_screen_loss_never_clears_normal_screen(self, monkeypatch):
         terminal = VirtualTerminal("supported", normal_screen=PROMPT)
 
@@ -1116,9 +1168,17 @@ class TestWrite:
 def _end_input_once_shown(device: TerminalDevice, screen: str) -> None:
     """End the input once the alternate screen ends with ``screen``, or after a while if it never does.
 
-    Should a key typed in advance go missing, the entry then fails instead of waiting forever.
+    Should the session wrongly get that far, it then ends instead of waiting forever.
     """
     device.type_when_shown(screen, "\x04", timeout=5.0)
+
+
+def _end_input_if_stuck(device: TerminalDevice) -> None:
+    """End the input after a while, so an entry whose Enter goes missing fails instead of waiting forever.
+
+    Typing it as soon as the entry ends could reach the restored terminal, and macOS shows a Ctrl-D it echoes.
+    """
+    device.type_when_shown("never shown", "\x04", timeout=5.0)
 
 
 class TestProtectedEntry:
@@ -1127,7 +1187,7 @@ class TestProtectedEntry:
 
         with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
             device.type("dog\x15  café under starx\x7fs \r")
-            _end_input_once_shown(device, "Gravitational constant: \n")
+            _end_input_if_stuck(device)
             entry = protected.read_hidden_line("Gravitational constant: ")
 
         assert entry == "  café under stars "
@@ -1139,7 +1199,7 @@ class TestProtectedEntry:
 
         with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
             device.type("2026\x1b[A\r")
-            _end_input_once_shown(device, "Epoch: 2026\n")
+            _end_input_if_stuck(device)
             entry = protected.read_visible_line("Epoch: ")
 
         assert entry == "2026"
@@ -1214,6 +1274,17 @@ def _flush_until_typed(device: TerminalDevice, helper: threading.Thread) -> None
 
 
 class TestTerminalHarness:
+    def test_input_settings_leave_out_the_mark_for_typing_to_process_again(self):
+        controller, device = pty.openpty()
+        before = input_settings(device)
+
+        _turn_on(device, termios.PENDIN)  # macOS sets it by itself once line buffering returns
+        after = input_settings(device)
+
+        os.close(device)
+        os.close(controller)
+        assert after == before
+
     def test_leaving_the_device_cancels_typing_that_still_waits_for_its_prompt(self):
         fired: list[str] = []
         started = time.monotonic()
@@ -1393,13 +1464,13 @@ class TestAlternateScreenDuringTheObservation:
     def test_paused_output_is_not_confirmed_in_time(self):
         with TerminalDevice(VirtualTerminal("supported")) as device:
             backend = _protected_backend(device)
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             with _rescued_output(device.fd):
                 _stop_output(device.fd, device.fd)
                 started = time.monotonic()
                 confirmed = backend.confirm_alternate_screen()
                 elapsed = time.monotonic() - started
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
             blocking = os.get_blocking(device.fd)
             termios.tcflow(device.fd, termios.TCOON)
 
@@ -1412,7 +1483,7 @@ class TestAlternateScreenDuringTheObservation:
         terminal = VirtualTerminal("supported", normal_screen=PROMPT)
 
         with TerminalDevice(terminal) as device:
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             with (
                 _rescued_output(device.fd),
                 pytest.raises(ProtectionLostError) as raised,
@@ -1422,7 +1493,7 @@ class TestAlternateScreenDuringTheObservation:
                 started = time.monotonic()
                 protected.write(ENTRY)
             elapsed = time.monotonic() - started
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
             blocking = os.get_blocking(device.fd)
 
         assert str(raised.value) == ALTERNATE_SCREEN_LOST
@@ -1467,9 +1538,9 @@ class TestAlternateScreenDuringTheObservation:
     def test_input_settings_are_left_alone(self):
         with TerminalDevice(VirtualTerminal("supported")) as device:
             backend = _protected_backend(device)
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             backend.confirm_alternate_screen()
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert after == before
 
@@ -1765,6 +1836,32 @@ class TestLineBufferingTurnedOnBeforeARead:
 
 
 class TestDrainingBeforeRestoring:
+    def test_output_is_resumed_before_a_change_that_may_wait_for_it(self, monkeypatch):
+        real_tcflow = termios.tcflow
+        real_tcsetattr = termios.tcsetattr
+        paused = False
+        waited: list[bool] = []
+
+        def record_pause(fd: int, action: int) -> None:
+            nonlocal paused
+            real_tcflow(fd, action)
+            paused = action == termios.TCOOFF
+
+        def record_wait(fd: int, when: int, settings: list[Any]) -> None:
+            # macOS waits here, without a limit, for output that is paused. A Linux pseudo-terminal never does.
+            if when != termios.TCSANOW:
+                waited.append(paused)
+            real_tcsetattr(fd, termios.TCSANOW, settings)
+
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            monkeypatch.setattr(termios, "tcflow", record_pause)
+            monkeypatch.setattr(termios, "tcsetattr", record_wait)
+            _stop_output(device.fd, device.fd)
+            backend.restore_input()
+
+        assert waited == [False]
+
     def test_input_that_never_pauses_does_not_delay_restoring(self):
         with TerminalDevice(VirtualTerminal()) as device:
             backend = _hidden_backend(device)
@@ -1969,10 +2066,10 @@ class TestLinesShownDuringTheObservation:
             settings = termios.tcgetattr(device.fd)
             settings[1] &= ~getattr(termios, flag)
             termios.tcsetattr(device.fd, termios.TCSANOW, settings)
-            before = termios.tcgetattr(device.fd)
+            before = device.input_settings()
             with ProtectedTerminal(_backend(device)) as protected:
                 protected.write("January 24\nFebruary 9\n")
-            after = termios.tcgetattr(device.fd)
+            after = device.input_settings()
 
         assert b"January 24\r\nFebruary 9\r\n" in terminal.output
         assert after == before
@@ -2042,7 +2139,7 @@ class TestProtectedEntryDuringTheObservation:
 
         with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
             device.type("02\r2026\rcafé under stars\r")
-            _end_input_once_shown(device, "Gravitational constant: \n")
+            _end_input_if_stuck(device)
             entries = [
                 protected.read_visible_line("Orbital model: "),
                 protected.read_visible_line("Epoch: "),
