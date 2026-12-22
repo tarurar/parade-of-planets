@@ -574,6 +574,23 @@ class TestWindowsConsole:
         assert console.shows_original_buffer
         assert console.open_handles == set()
 
+    def test_shown_buffer_that_cannot_be_closed_at_first_confirms_nothing_and_is_closed(self):
+        class _RefusesFirstClosing(FakeKernel32):
+            def CloseHandle(self, handle: int) -> int:
+                self.closes_handles = bool(self.close_attempts)
+                return super().CloseHandle(handle)
+
+        console = _RefusesFirstClosing()
+        backend = WindowsTerminalBackend(console)
+
+        confirmed = backend.enter_alternate_screen()
+        open_after_the_check = set(console.open_handles)
+        backend.leave_alternate_screen()
+
+        assert not confirmed
+        assert open_after_the_check == set(console.buffers) - {console.active}
+        assert console.open_handles == set()
+
     def test_redirected_output_creates_no_buffer(self):
         console = FakeKernel32(console_output=False)
 
@@ -845,8 +862,9 @@ class TestWindowsReadKey:
         assert console.unread == ""
 
     def test_failed_close_handle_still_restores_active_buffer_and_raises(self):
-        console = FakeKernel32(closes_handles=False)
+        console = FakeKernel32()
         backend = _hidden_console(console)
+        console.closes_handles = False
         alternate = console.active
 
         with pytest.raises(OSError):
@@ -854,6 +872,21 @@ class TestWindowsReadKey:
 
         assert console.shows_original_buffer
         assert alternate in console.close_attempts
+
+    def test_alternate_buffer_the_console_first_refuses_to_close_is_closed_on_leaving(self):
+        class _RefusesFirstClosing(FakeKernel32):
+            def CloseHandle(self, handle: int) -> int:
+                self.closes_handles = handle not in self.buffers or handle in self.close_attempts
+                return super().CloseHandle(handle)
+
+        console = _RefusesFirstClosing()
+
+        with pytest.raises(OSError), ProtectedTerminal(WindowsTerminalBackend(console)):
+            alternate = console.active
+
+        assert console.close_attempts.count(alternate) == 2
+        assert console.open_handles == set()
+        assert console.shows_original_buffer
 
     def test_failed_restore_active_buffer_still_closes_handle_and_raises(self):
         console = FakeKernel32(restores_active_buffer=False)

@@ -351,6 +351,7 @@ class TerminalDevice:
         self._controller, self.fd = _open_pty(columns, rows)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._helpers: list[threading.Thread] = []
 
     def __enter__(self) -> TerminalDevice:
         self._thread.start()
@@ -358,7 +359,8 @@ class TerminalDevice:
 
     def __exit__(self, *exc_info: object) -> None:
         self._stop.set()
-        self._thread.join()
+        for thread in (*self._helpers, self._thread):  # none may use a descriptor once it is closed
+            thread.join()
         os.close(self.fd)
         os.close(self._controller)
 
@@ -373,17 +375,25 @@ class TerminalDevice:
 
         ``first`` runs just before typing, for whatever happens to the terminal while the prompt waits.
         The keys go out after ``timeout`` regardless, so the code under test never waits forever.
+        Leaving the context cancels a wait without typing and finishes typing already under way.
         """
 
         def observer() -> None:
             deadline = time.monotonic() + timeout
-            while not self.terminal.alternate_screen.endswith(prompt) and time.monotonic() < deadline:
-                time.sleep(0.01)
+            while (
+                not self._stop.is_set()
+                and not self.terminal.alternate_screen.endswith(prompt)
+                and time.monotonic() < deadline
+            ):
+                self._stop.wait(0.01)
+            if self._stop.is_set():
+                return
             if first is not None:
                 first()
             self.type(keys)
 
         thread = threading.Thread(target=observer, daemon=True)
+        self._helpers.append(thread)
         thread.start()
         return thread
 
