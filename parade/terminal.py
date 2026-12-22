@@ -266,7 +266,10 @@ class ProtectedTerminal:
     def clear_screen(self) -> None:
         """Erase the alternate screen."""
         self.verify_protections()
-        self._backend.clear_screen()
+        if isinstance(self._backend, PosixTerminalBackend):
+            self._backend.clear_screen(before_retry=self.verify_protections)
+        else:
+            self._backend.clear_screen()
 
     def terminal_size(self) -> tuple[int, int]:
         """The visible screen as ``(columns, rows)``."""
@@ -833,8 +836,8 @@ class PosixTerminalBackend:
         """Show text within the reply timeout, rechecking via ``before_retry`` after any pause or partial write."""
         self._write_bounded(text.encode("utf-8", "replace"), before_retry=before_retry)
 
-    def clear_screen(self) -> None:
-        self._write_bounded(_CLEAR_SCREEN)
+    def clear_screen(self, *, before_retry: Callable[[], None] | None = None) -> None:
+        self._write_bounded(_CLEAR_SCREEN, before_retry=before_retry)
 
     def terminal_size(self) -> tuple[int, int]:
         try:

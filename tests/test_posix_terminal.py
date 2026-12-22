@@ -1043,6 +1043,35 @@ class TestWrite:
         assert "cat" not in terminal.alternate_screen
         assert terminal.normal_screen == PROMPT
 
+    def test_paused_output_that_resumes_after_screen_loss_never_clears_normal_screen(self, monkeypatch):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            backend = PosixTerminalBackend(device.fd, device.fd, reply_timeout=0.5)
+            real_confirm = backend.confirm_alternate_screen
+            resume_timer: threading.Timer | None = None
+
+            def pause_and_lose_screen_after_confirm() -> bool:
+                nonlocal resume_timer
+                active = real_confirm()
+                if resume_timer is None:
+                    termios.tcflow(device.fd, termios.TCOOFF)
+                    terminal.lose_alternate_screen()
+                    resume_timer = threading.Timer(0.05, termios.tcflow, args=(device.fd, termios.TCOON))
+                    resume_timer.start()
+                return active
+
+            with ProtectedTerminal(backend) as protected:
+                monkeypatch.setattr(backend, "confirm_alternate_screen", pause_and_lose_screen_after_confirm)
+                with pytest.raises(ProtectionLostError) as raised:
+                    protected.clear_screen()
+            if resume_timer is not None:
+                resume_timer.join(timeout=2.0)
+
+        assert str(raised.value) == ALTERNATE_SCREEN_LOST
+        assert terminal.erasures == []
+        assert terminal.normal_screen == PROMPT
+
     def test_terminal_that_accepts_nothing_stops_the_observation(self, monkeypatch):
         attempts: list[bytes] = []
 
