@@ -47,6 +47,8 @@ _REPORT = b"\x1b[?1049;%d$y"
 _READ_SIZE = 4096
 _QUIET = 0.1
 _POLL_INTERVAL = 0.05
+_TYPING_CHUNK = 256
+_flush = termios.tcflush  # the system's own, whatever a test puts in its place
 
 
 def assert_protected_requests(requests: Sequence[str], *, min_rechecks: int = 1) -> None:
@@ -359,8 +361,12 @@ class TerminalDevice:
 
     def __exit__(self, *exc_info: object) -> None:
         self._stop.set()
-        for thread in (*self._helpers, self._thread):  # none may use a descriptor once it is closed
-            thread.join()
+        for helper in self._helpers:  # no thread may use a descriptor once it is closed
+            helper.join(0.01)
+            while helper.is_alive():
+                _flush(self.fd, termios.TCIFLUSH)  # makes room for typing that nobody reads
+                helper.join(0.01)
+        self._thread.join()
         os.close(self.fd)
         os.close(self._controller)
 
@@ -375,7 +381,7 @@ class TerminalDevice:
 
         ``first`` runs just before typing, for whatever happens to the terminal while the prompt waits.
         The keys go out after ``timeout`` regardless, so the code under test never waits forever.
-        Leaving the context cancels a wait without typing and finishes typing already under way.
+        Leaving the context cancels a wait without typing and stops typing already under way.
         """
 
         def observer() -> None:
@@ -390,7 +396,11 @@ class TerminalDevice:
                 return
             if first is not None:
                 first()
-            self.type(keys)
+            typed = keys.encode() if isinstance(keys, str) else keys
+            for start in range(0, len(typed), _TYPING_CHUNK):
+                if self._stop.is_set():
+                    return
+                self.type(typed[start : start + _TYPING_CHUNK])
 
         thread = threading.Thread(target=observer, daemon=True)
         self._helpers.append(thread)

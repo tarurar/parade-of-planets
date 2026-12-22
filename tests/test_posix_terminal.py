@@ -917,6 +917,13 @@ class _RestlessTypist(PosixTerminalBackend):
         return "1" if time.monotonic() < self._stops_at else "EOF"
 
 
+def _flush_until_typed(device: TerminalDevice, helper: threading.Thread) -> None:
+    """Let typing that nobody reads finish, so a test whose device waits for it fails instead of hanging."""
+    while helper.is_alive():
+        termios.tcflush(device.fd, termios.TCIFLUSH)
+        helper.join(0.01)
+
+
 class TestTerminalHarness:
     def test_leaving_the_device_cancels_typing_that_still_waits_for_its_prompt(self):
         fired: list[str] = []
@@ -945,6 +952,22 @@ class TestTerminalHarness:
 
         assert not helper.is_alive()
         assert still_open == [True]
+
+    def test_leaving_the_device_stops_typing_that_nobody_reads(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            _hidden_backend(device)  # without line buffering, a full terminal makes further typing wait
+            helper = device.type_when_shown("", "x" * 100_000)
+            helper.join(0.3)
+            waiting = helper.is_alive()
+            rescue = threading.Timer(2.0, _flush_until_typed, args=(device, helper))
+            rescue.start()
+            started = time.monotonic()
+
+        elapsed = time.monotonic() - started
+        rescue.cancel()
+        assert waiting
+        assert not helper.is_alive()
+        assert elapsed < 1.0
 
     def test_collecting_keys_stops_at_the_end_of_input(self):
         input_read, input_write = os.pipe()

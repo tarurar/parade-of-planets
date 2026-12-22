@@ -30,6 +30,8 @@ ENABLE_LINE_INPUT = 0x0002
 DEFAULT_INPUT_MODE = 0x01F7  # processed, line and echo input, mouse, insert, quick edit, extended flags, auto position
 KEY_EVENT = 0x0001
 FOCUS_EVENT = 0x0010
+VK_MENU = 0x12
+CONSOLE_READ_NOWAIT = 0x0002
 WAIT_OBJECT_0 = 0x00000000
 WAIT_TIMEOUT = 0x00000102
 WAIT_FAILED = 0xFFFFFFFF
@@ -48,6 +50,12 @@ class ConsoleEvent:
     virtual_key: int = 0
     char_code: int = 0
     repeat_count: int = 1
+
+    @property
+    def is_typing(self) -> bool:
+        """A key press, or the release of Alt that delivers a character composed on the numeric keypad."""
+        composed = self.virtual_key == VK_MENU and self.char_code != 0
+        return self.event_type == KEY_EVENT and (self.key_down or composed)
 
 
 def key_event(char: str = "", *, virtual_key: int = 0, key_down: bool = True, repeat_count: int = 1) -> ConsoleEvent:
@@ -147,11 +155,7 @@ class FakeKernel32:
 
     @property
     def unread(self) -> str:
-        return "".join(
-            chr(event.char_code)
-            for event in self._events
-            if event.event_type == KEY_EVENT and event.key_down and event.char_code
-        )
+        return "".join(chr(event.char_code) for event in self._events if event.is_typing and event.char_code)
 
     @property
     def units_read(self) -> int:
@@ -237,10 +241,17 @@ class FakeKernel32:
         record.Event.KeyEvent.wVirtualScanCode = 0
         record.Event.KeyEvent.uChar.UnicodeChar = next_event.char_code
         record.Event.KeyEvent.dwControlKeyState = 0
-        if next_event.event_type == KEY_EVENT and next_event.key_down:
+        if next_event.is_typing:
             self._units_read += 1
         events_read.contents.value = 1
         return 1
+
+    def ReadConsoleInputExW(self, handle: int, buffer, length: int, events_read, flags: int) -> int:
+        idles = self.wait_on_empty or self._idle_callback_ran
+        if flags & CONSOLE_READ_NOWAIT and handle == _CONSOLE_INPUT and not self._events and idles:
+            events_read.contents.value = 0
+            return 1
+        return self.ReadConsoleInputW(handle, buffer, length, events_read)
 
     def WriteConsoleW(self, handle: int, text: str, count: int, written, reserved) -> int:
         buffer = self._buffer(handle)

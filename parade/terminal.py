@@ -122,6 +122,8 @@ _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 _ACTIVE_SCREEN_BUFFER = "CONOUT$"
 _CURSOR_MARKERS = ((1, 0), (0, 0))
 _KEY_EVENT = 0x0001
+_VK_MENU = 0x12  # the Alt key
+_CONSOLE_READ_NOWAIT = 0x0002
 _WAIT_OBJECT_0 = 0x00000000
 _WAIT_TIMEOUT = 0x00000102
 _TIMED_OUT = object()
@@ -637,6 +639,7 @@ class PosixTerminalBackend:
         self._startup_input: list[Any] | None = None
         self._original_input: list[Any] | None = None
         self._flush_pending = False
+        self._original_fd_flags: int | None = None
         self._unread: bytes | None = None
         self._typed_ahead: deque[int] = deque()
         self._utf8_pending = b""
@@ -688,19 +691,18 @@ class PosixTerminalBackend:
     def restore_input(self) -> None:
         self._discard_buffered_input()
         first_error: BaseException | None = None
-        try:
-            self._finish_hidden_input()
-        except termios.error as error:
-            first_error = error
-        if self._startup_input is not None:
+        for restore in (self._finish_hidden_input, self._restore_startup_input, self._restore_fd_flags):
             try:
-                termios.tcsetattr(self._input_fd, termios.TCSANOW, self._startup_input)
-                self._startup_input = None
-            except termios.error as error:
-                if first_error is None:
-                    first_error = error
+                restore()
+            except _CLEANUP_ERRORS as error:
+                first_error = first_error or error
         if first_error is not None:
             raise first_error
+
+    def _restore_startup_input(self) -> None:
+        if self._startup_input is not None:
+            termios.tcsetattr(self._input_fd, termios.TCSANOW, self._startup_input)
+            self._startup_input = None
 
     def _discard_buffered_input(self) -> None:
         self._unread = None
@@ -723,21 +725,19 @@ class PosixTerminalBackend:
     def _flush_and_restore(self, original: list[Any]) -> None:
         """Discard unread typing and restore the settings in one step, so nothing typed in between slips through.
 
-        If the terminal refuses, still try each step alone before reporting the refusal. Flushing stays pending
-        until both the flush and the settings restoration have succeeded.
+        If the terminal refuses, still try each step alone before reporting the refusal. The settings come first,
+        so the flush also discards anything typed before they took effect. Flushing stays pending until both
+        the settings restoration and the flush have succeeded.
         """
         try:
             self._restore_settings(original, termios.TCSAFLUSH)
             self._flush_pending = False
         except termios.error:
-            flushed = False
-            with contextlib.suppress(termios.error):
-                termios.tcflush(self._input_fd, termios.TCIFLUSH)
-                flushed = True
             with contextlib.suppress(termios.error):
                 self._restore_settings(original)
-            if flushed and self._original_input is None:
-                self._flush_pending = False
+            with contextlib.suppress(termios.error):
+                termios.tcflush(self._input_fd, termios.TCIFLUSH)
+                self._flush_pending = self._original_input is not None
             raise
 
     def _flush_input(self) -> None:
@@ -899,20 +899,28 @@ class PosixTerminalBackend:
         """Up to ``size`` bytes of input, or None if the read would wait, whatever the terminal's settings are now.
 
         The flag belongs to the open terminal, which other programs share, so it is set only for this read.
+        The earlier flags are kept until they are back, so ``restore_input`` can finish what this read could not.
         """
         if sys.platform == "win32":  # pragma: no cover - Windows has no such flag
             raise OSError("This system cannot read a terminal without waiting.")
         flags = fcntl.fcntl(self._input_fd, fcntl.F_GETFL)
-        blocking = not flags & os.O_NONBLOCK
         try:
-            if blocking:
+            if not flags & os.O_NONBLOCK:
+                if self._original_fd_flags is None:
+                    self._original_fd_flags = flags
                 fcntl.fcntl(self._input_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
             return os.read(self._input_fd, size)
         except BlockingIOError:
             return None
         finally:
-            if blocking:
-                fcntl.fcntl(self._input_fd, fcntl.F_SETFL, flags)
+            self._restore_fd_flags()
+
+    def _restore_fd_flags(self) -> None:
+        """Make reads block again if they did, keeping the flags for another attempt until the system accepts them."""
+        if self._original_fd_flags is None:
+            return
+        fcntl.fcntl(self._input_fd, fcntl.F_SETFL, self._original_fd_flags)
+        self._original_fd_flags = None
 
     def _restore_settings(self, original: list[Any], when: int | None = None) -> None:
         """Restore the settings, keeping them for another attempt until the terminal accepts them."""
@@ -1136,6 +1144,18 @@ class Kernel32(Protocol):
         /,
     ) -> int: ...
 
+    def ReadConsoleInputExW(
+        self,
+        handle: Handle,
+        buffer: ctypes._Pointer[InputRecord],
+        length: int,
+        events_read: ctypes._Pointer[wintypes.DWORD],
+        flags: int,
+        /,
+    ) -> int:
+        """Older Windows versions lack this function."""
+        ...
+
     def WriteConsoleW(
         self, handle: Handle, text: str, count: int, written: ctypes._Pointer[wintypes.DWORD], reserved: None, /
     ) -> int: ...
@@ -1161,9 +1181,14 @@ class WindowsTerminalBackend:
     not yet read.
 
     Text goes to the alternate buffer itself, never to standard output,
-    which still names the original buffer. Keys arrive via ``ReadConsoleInputW``
-    so navigation keys (arrows, Page Up, Page Down, Home and End) work
-    alongside Unicode characters and control keys.
+    which still names the original buffer. Keys arrive as console input
+    records so navigation keys (arrows, Page Up, Page Down, Home and End)
+    work alongside Unicode characters and control keys. A character typed as
+    Alt and its numeric keypad code arrives when Alt is released.
+
+    Another program can take the input reported ready, so a read with a
+    timeout never waits for more, except on older Windows versions, whose
+    reads always wait.
     """
 
     def __init__(self, kernel32: Kernel32) -> None:
@@ -1218,14 +1243,12 @@ class WindowsTerminalBackend:
     def restore_input(self) -> None:
         self._pending.clear()
         self._pending_high_surrogate = None
-        # Keep flushing pending until both the flush and the mode restoration have succeeded.
-        flushed = False
-        if self._flush_pending:
-            flushed = bool(self._kernel32.FlushConsoleInputBuffer(self._input))
+        # The mode comes first, so the flush also discards anything typed before it took effect.
+        # Keep flushing pending until both the mode restoration and the flush have succeeded.
         if self._original_input_mode is not None:
             self._restore_mode(self._original_input_mode)
-        if flushed and self._original_input_mode is None:
-            self._flush_pending = False
+        if self._flush_pending and self._kernel32.FlushConsoleInputBuffer(self._input):
+            self._flush_pending = self._original_input_mode is not None
         if self._flush_pending or self._original_input_mode is not None:
             raise OSError("The console could not restore input settings.")
 
@@ -1299,10 +1322,10 @@ class WindowsTerminalBackend:
         while True:
             if not self._wait_for_input(deadline):
                 return _TIMED_OUT
-            if not self._read_one_record(record):
+            status = self._read_one_record(record, wait=deadline is None)
+            if status == "eof":
                 return None
-            event = self._decode_key_event(record)
-            if event is not None:
+            if status == "record" and (event := self._decode_key_event(record)) is not None:
                 return event
             if deadline is not None and time.monotonic() >= deadline:
                 return _TIMED_OUT
@@ -1318,17 +1341,27 @@ class WindowsTerminalBackend:
             return False
         raise OSError("The console could not wait for input.")
 
-    def _read_one_record(self, record: InputRecord) -> bool:
+    def _read_one_record(self, record: InputRecord, *, wait: bool = False) -> Literal["record", "empty", "eof"]:
+        """Read the next record, without waiting for one to arrive unless ``wait`` or on older Windows versions."""
         count = wintypes.DWORD()
-        return bool(
-            self._kernel32.ReadConsoleInputW(self._input, ctypes.pointer(record), 1, ctypes.pointer(count))
-            and count.value
-        )
+        arguments = self._input, ctypes.pointer(record), 1, ctypes.pointer(count)
+        read_without_waiting = None if wait else getattr(self._kernel32, "ReadConsoleInputExW", None)
+        if read_without_waiting is None:
+            succeeded = self._kernel32.ReadConsoleInputW(*arguments)
+        else:
+            succeeded = read_without_waiting(*arguments, _CONSOLE_READ_NOWAIT)
+        if not succeeded:
+            return "eof"
+        return "record" if count.value else "empty"
 
     def _decode_key_event(self, record: InputRecord) -> str | None:
-        if record.EventType != _KEY_EVENT or not record.Event.KeyEvent.bKeyDown:
+        """The key pressed, or the character composed with Alt and the numeric keypad once Alt is released."""
+        if record.EventType != _KEY_EVENT:
             return None
         key_event = record.Event.KeyEvent
+        composed = key_event.wVirtualKeyCode == _VK_MENU and key_event.uChar.UnicodeChar
+        if not key_event.bKeyDown and not composed:
+            return None
         if key_event.uChar.UnicodeChar:
             event: str | None = chr(key_event.uChar.UnicodeChar)
         else:
@@ -1367,9 +1400,10 @@ class WindowsTerminalBackend:
         if position is None:
             return False
         try:
-            return all(self._shown_cursor_follows(*marker) for marker in _CURSOR_MARKERS)
+            confirmed = all(self._shown_cursor_follows(*marker) for marker in _CURSOR_MARKERS)
         finally:
-            self._kernel32.SetConsoleCursorPosition(self._alternate, Coord(*position))
+            restored = bool(self._kernel32.SetConsoleCursorPosition(self._alternate, Coord(*position)))
+        return confirmed and restored
 
     def _shown_cursor_follows(self, x: int, y: int) -> bool:
         """Move the alternate buffer's cursor and report whether the buffer the console shows moved with it."""
@@ -1433,10 +1467,16 @@ if sys.platform == "win32":  # pragma: no cover - needs a Windows console
             "FlushConsoleInputBuffer": (bool_, [handle]),
             "WaitForSingleObject": (dword, [handle, dword]),
             "ReadConsoleInputW": (bool_, [handle, ctypes.POINTER(InputRecord), dword, ctypes.POINTER(dword)]),
+            "ReadConsoleInputExW": (
+                bool_,
+                [handle, ctypes.POINTER(InputRecord), dword, ctypes.POINTER(dword), wintypes.USHORT],
+            ),
             "WriteConsoleW": (bool_, [handle, wintypes.LPCWSTR, dword, ctypes.POINTER(dword), wintypes.LPVOID]),
             "FillConsoleOutputCharacterW": (bool_, [handle, wintypes.WCHAR, dword, coord, ctypes.POINTER(dword)]),
         }
         for name, (restype, argtypes) in signatures.items():
+            if name == "ReadConsoleInputExW" and not hasattr(kernel32, name):
+                continue  # older Windows versions lack it
             function = getattr(kernel32, name)
             function.restype = restype
             function.argtypes = argtypes

@@ -13,6 +13,7 @@ from tests.fake_kernel32 import (
     DEFAULT_INPUT_MODE,
     ENABLE_LINE_INPUT,
     FOCUS_EVENT,
+    VK_MENU,
     ConsoleEvent,
     FakeKernel32,
     key_event,
@@ -721,6 +722,58 @@ class TestWindowsReadKey:
 
         assert keys == ["a", " ", " ", " ", "b", "a", "a", "a", "b", "DOWN", "DOWN"]
 
+    @pytest.mark.parametrize(
+        ("events", "keys"),
+        [
+            pytest.param([key_event("é", virtual_key=VK_MENU, key_down=False)], ["é"], id="accent"),
+            pytest.param(
+                [
+                    key_event("\ud83e", virtual_key=VK_MENU, key_down=False),
+                    key_event("\ude90", virtual_key=VK_MENU, key_down=False),
+                ],
+                ["🪐"],
+                id="surrogate-pair",
+            ),
+            pytest.param(
+                [key_event("é", virtual_key=VK_MENU, key_down=False, repeat_count=2)], ["é", "é"], id="repeated"
+            ),
+        ],
+    )
+    def test_character_composed_with_alt_arrives_when_alt_is_released(self, events, keys):
+        backend = _hidden_console(FakeKernel32(events=events))
+
+        read = [backend.read_key() for _ in keys]
+
+        assert read == keys
+        assert backend.read_key() == "EOF"
+
+    def test_entry_with_a_character_composed_with_alt_arrives_whole(self):
+        events = [
+            *(key_event(character) for character in "caf"),
+            key_event(virtual_key=VK_MENU),
+            key_event("é", virtual_key=VK_MENU, key_down=False),
+            *(key_event(character) for character in " under stars\r"),
+        ]
+        console = FakeKernel32(events=events)
+
+        with ProtectedTerminal(WindowsTerminalBackend(console)) as protected:
+            entry = protected.read_hidden_line("Gravitational constant: ")
+
+        assert entry == "café under stars"
+
+    @pytest.mark.parametrize(
+        "released",
+        [
+            pytest.param(key_event("x", virtual_key=0x58, key_down=False), id="letter"),
+            pytest.param(key_event(virtual_key=VK_MENU, key_down=False), id="alt-alone"),
+            pytest.param(key_event(virtual_key=0x28, key_down=False), id="arrow"),
+        ],
+    )
+    def test_ordinary_key_release_is_ignored(self, released):
+        backend = _hidden_console(FakeKernel32(events=[released, key_event("a")]))
+
+        assert backend.read_key() == "a"
+
     def test_pending_repeats_are_discarded_on_restore(self):
         console = FakeKernel32(events=[key_event("a", repeat_count=3)])
         backend = _hidden_console(console)
@@ -812,6 +865,43 @@ class TestWindowsReadKey:
         assert console.units_read == 0
         assert console.shows_original_buffer
         assert console.input_mode == DEFAULT_INPUT_MODE
+
+    def test_input_taken_by_another_program_before_the_read_never_delays_noticing_the_loss(self):
+        class _InputTakenOnceReady(FakeKernel32):
+            def WaitForSingleObject(self, handle: int, milliseconds: int) -> int:
+                ready = super().WaitForSingleObject(handle, milliseconds)
+                if self._events:
+                    self._events.clear()
+                    self.turn_echo_on()
+                return ready
+
+        console = _InputTakenOnceReady(typed="x", wait_on_empty=True)
+
+        with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(WindowsTerminalBackend(console)) as term:
+            term.read_hidden_line("Gravitational constant: ")
+
+        assert str(raised.value) == HIDDEN_INPUT_LOST_MESSAGE
+        assert console.units_read == 0
+        assert console.input_mode == DEFAULT_INPUT_MODE
+
+    def test_reading_without_a_timeout_waits_instead_of_polling(self):
+        class _KeyArrivesDuringTheRead(FakeKernel32):
+            def ReadConsoleInputExW(self, handle: int, buffer, length: int, events_read, flags: int) -> int:
+                raise AssertionError("The read returned at once, so an idle console would be polled without a pause.")
+
+        console = _KeyArrivesDuringTheRead(wait_on_empty=True)
+        console.while_waiting[0] = lambda: console._events.append(key_event("a"))
+        backend = _hidden_console(console)
+
+        assert backend.read_key() == "a"
+
+    def test_older_console_that_cannot_read_without_waiting_still_reads_keys(self):
+        class _OlderConsole(FakeKernel32):
+            ReadConsoleInputExW = None
+
+        backend = _hidden_console(_OlderConsole(typed="a"))
+
+        assert backend.read_key(timeout=0.05) == "a"
 
     def test_input_mode_the_console_first_refuses_to_restore_is_restored_on_leaving(self):
         class _RefusesFirstRestoration(FakeKernel32):
@@ -947,6 +1037,20 @@ class TestWindowsConsoleDuringTheObservation:
         backend.confirm_alternate_screen()
 
         assert console.shown_buffer.cursor == (7, 3)
+
+    def test_cursor_that_cannot_return_is_not_confirmed(self):
+        class _KeepsTheCursorFromReturning(FakeKernel32):
+            def SetConsoleCursorPosition(self, handle: int, position) -> int:
+                self.positions_cursor = (position.X, position.Y) != (7, 3)
+                return super().SetConsoleCursorPosition(handle, position)
+
+        console = _KeepsTheCursorFromReturning()
+        backend = _hidden_console(console)
+        console.buffers[console.active].cursor = (7, 3)
+
+        confirmed = backend.confirm_alternate_screen()
+
+        assert not confirmed
 
     def test_nothing_is_confirmed_without_a_switch(self):
         assert not WindowsTerminalBackend(FakeKernel32()).confirm_alternate_screen()
