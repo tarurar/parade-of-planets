@@ -524,7 +524,7 @@ class TestFailedRestoration:
             ),
             pytest.param(
                 "restores_input_mode",
-                1,
+                2,
                 lambda console: (console.unread, console.shows_original_buffer),
                 ("", True),
                 id="restores-input-mode",

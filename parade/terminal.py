@@ -723,17 +723,21 @@ class PosixTerminalBackend:
     def _flush_and_restore(self, original: list[Any]) -> None:
         """Discard unread typing and restore the settings in one step, so nothing typed in between slips through.
 
-        If the terminal refuses, still try each step alone before reporting the refusal. A step that fails on its
-        own stays pending for another attempt.
+        If the terminal refuses, still try each step alone before reporting the refusal. Flushing stays pending
+        until both the flush and the settings restoration have succeeded.
         """
         try:
             self._restore_settings(original, termios.TCSAFLUSH)
             self._flush_pending = False
         except termios.error:
+            flushed = False
             with contextlib.suppress(termios.error):
-                self._flush_input()
+                termios.tcflush(self._input_fd, termios.TCIFLUSH)
+                flushed = True
             with contextlib.suppress(termios.error):
                 self._restore_settings(original)
+            if flushed and self._original_input is None:
+                self._flush_pending = False
             raise
 
     def _flush_input(self) -> None:
@@ -1214,11 +1218,14 @@ class WindowsTerminalBackend:
     def restore_input(self) -> None:
         self._pending.clear()
         self._pending_high_surrogate = None
-        # Whichever step the console refuses stays pending for another attempt.
-        if self._flush_pending and self._kernel32.FlushConsoleInputBuffer(self._input):
-            self._flush_pending = False
+        # Keep flushing pending until both the flush and the mode restoration have succeeded.
+        flushed = False
+        if self._flush_pending:
+            flushed = bool(self._kernel32.FlushConsoleInputBuffer(self._input))
         if self._original_input_mode is not None:
             self._restore_mode(self._original_input_mode)
+        if flushed and self._original_input_mode is None:
+            self._flush_pending = False
         if self._flush_pending or self._original_input_mode is not None:
             raise OSError("The console could not restore input settings.")
 
