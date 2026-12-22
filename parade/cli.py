@@ -272,5 +272,7 @@ def discard_unwritten_output() -> None:
 
 
 def _report(message: str, status: int) -> int:
-    print(message, file=sys.stderr)
+    if sys.stderr is not None:
+        with contextlib.suppress(OSError, ValueError, KeyboardInterrupt):
+            print(message, file=sys.stderr)
     return status

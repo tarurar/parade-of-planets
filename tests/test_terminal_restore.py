@@ -1265,9 +1265,12 @@ class TestTypingLeftUnreadAtAPosixTerminal:
         with TerminalDevice(terminal) as device:
 
             def flood_and_lose_protection(*args: object, **kwargs: object) -> bytes:
-                device.type(FLOOD)
-                assert select.select([device.fd], [], [], 2.0)[0]
+                _type_flood(device)
                 if screen_lost:
+                    deadline = time.monotonic() + 2.0
+                    while not terminal.alternate_screen.endswith("\n"):
+                        assert time.monotonic() < deadline
+                        time.sleep(0.005)
                     terminal.lose_alternate_screen()
                 _turn_on(device.fd, termios.ECHO)
                 return CAFE_UNDER_STARS_2026

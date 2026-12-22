@@ -197,6 +197,18 @@ class TestHelp:
         assert completed.returncode == 1
         assert completed.stderr == "Unexpected failure. The observatory stopped.\n"
 
+    def test_interrupted_or_absent_stderr_returns_status_without_traceback(self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "stderr", None)
+        assert main([]) == 2
+        assert capsys.readouterr().out == ""
+
+        class _InterruptedStderr:
+            def write(self, text: str) -> int:
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(sys, "stderr", _InterruptedStderr())
+        assert main([]) == 2
+
 
 class TestFailedLaunch:
     @pytest.mark.parametrize("arguments", [[], *FAILED_LAUNCHES])

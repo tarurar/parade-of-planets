@@ -830,11 +830,11 @@ class PosixTerminalBackend:
         return _CONTROL_KEYS.get(character, character)
 
     def write(self, text: str, *, before_retry: Callable[[], None] | None = None) -> None:
-        """Show text, calling ``before_retry`` each time the terminal took only part of it."""
-        _write_all(self._output_fd, text.encode("utf-8", "replace"), before_retry=before_retry)
+        """Show text within the reply timeout, rechecking via ``before_retry`` after any pause or partial write."""
+        self._write_bounded(text.encode("utf-8", "replace"), before_retry=before_retry)
 
     def clear_screen(self) -> None:
-        _write_all(self._output_fd, _CLEAR_SCREEN)
+        self._write_bounded(_CLEAR_SCREEN)
 
     def terminal_size(self) -> tuple[int, int]:
         try:
@@ -999,32 +999,52 @@ class PosixTerminalBackend:
         with contextlib.suppress(termios.error):
             termios.tcflow(self._output_fd, termios.TCOON)
 
-    def _write_bounded(self, data: bytes) -> None:
+    def _write_bounded(self, data: bytes, *, before_retry: Callable[[], None] | None = None) -> None:
         """Write all of ``data`` within the reply timeout or fail, then let writes to the terminal wait again."""
         try:
-            self._write_in_time(data)
+            self._write_in_time(data, before_retry=before_retry)
         finally:
             self._restore_output()
 
-    def _write_in_time(self, data: bytes) -> None:
+    def _write_in_time(self, data: bytes, *, before_retry: Callable[[], None] | None = None) -> None:
         """Write all of ``data``, or fail once the terminal has not accepted it within the reply timeout.
 
         Output can pause again just before a write, so no write may wait. That also affects other programs that
         share the terminal, so ``_restore_output`` must follow.
         """
         deadline = time.monotonic() + self._reply_timeout
+        self._make_output_nonblocking()
+        while data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise OSError("The terminal stopped accepting output.")
+            if not _accepts_output(self._output_fd, 0):
+                if not _accepts_output(self._output_fd, remaining):
+                    raise OSError("The terminal stopped accepting output.")
+                self._recheck_before_retry(before_retry)
+                continue
+            try:
+                written = os.write(self._output_fd, data)
+            except BlockingIOError:
+                self._recheck_before_retry(before_retry)
+                continue
+            if written <= 0:
+                raise OSError("The terminal refused to accept the observation.")
+            data = data[written:]
+            if data:
+                self._recheck_before_retry(before_retry)
+
+    def _make_output_nonblocking(self) -> None:
         if os.get_blocking(self._output_fd):
             self._output_was_blocking = True
             os.set_blocking(self._output_fd, False)
-        while data:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not _accepts_output(self._output_fd, remaining):
-                raise OSError("The terminal stopped accepting output.")
-            with contextlib.suppress(BlockingIOError):
-                written = os.write(self._output_fd, data)
-                if written <= 0:
-                    raise OSError("The terminal refused to accept the observation.")
-                data = data[written:]
+
+    def _recheck_before_retry(self, before_retry: Callable[[], None] | None) -> None:
+        if before_retry is None:
+            return
+        self._restore_output()
+        before_retry()
+        self._make_output_nonblocking()
 
     def _restore_output(self) -> None:
         """Undo what writing or resuming output changed, keeping each step for another attempt until it succeeds."""
@@ -1180,16 +1200,6 @@ def _input_state(fd: int) -> Literal["idle", "ready", "hung up"]:
     if events & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
         return "hung up"
     return "ready" if events & select.POLLIN else "idle"
-
-
-def _write_all(fd: int, data: bytes, *, before_retry: Callable[[], None] | None = None) -> None:
-    while data:
-        written = os.write(fd, data)
-        if written <= 0:
-            raise OSError("The terminal refused to accept the observation.")
-        data = data[written:]
-        if data and before_retry is not None:
-            before_retry()
 
 
 class Coord(ctypes.Structure):
