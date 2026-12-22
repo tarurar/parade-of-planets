@@ -10,11 +10,13 @@ from parade.print import renderer as print_renderer
 from parade.print.cli import _default_filename, main
 from tests.ephemeris_halves import BOTTOM, TOP, assert_heading, assert_planetary_arc, half_of
 from tests.pdf_layout import read_pages
+from tests.test_cli import closed_pipe
 
 _COUNT_ERROR = "Epoch count must be at least 1."
 _RANGE_ERROR = "First and last epochs must be between 0001 and 9999."
 _INVALID_ARGS_ERROR = "Invalid printing arguments. Run 'parade-print --help' to see the options."
 _RENDER_FAILED_ERROR = "Unable to write the ephemeris PDF."
+_OUTPUT_FAILED_ERROR = "Unable to write to standard output."
 _PRINT_DEP_ERROR = (
     "Printing requires the optional print dependency. Install with: pip install 'parade-of-planets[print]'."
 )
@@ -301,6 +303,34 @@ class TestPrintEntryPoints:
         assert _SENTINEL not in result.stdout + result.stderr
         assert "Traceback" not in result.stderr
         assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("command", _ENTRY_POINTS)
+    @pytest.mark.parametrize(
+        ("argv", "files"),
+        [
+            pytest.param(["--help"], [], id="help"),
+            pytest.param(["--start", "2026", "--years", "1"], ["parade_2026_1y.pdf"], id="default-filename"),
+        ],
+    )
+    def test_closed_output_pipe_is_reported_without_details(self, tmp_path, command, argv, files):
+        stdout = closed_pipe()
+        try:
+            result = subprocess.run(
+                [*command(), *argv],
+                cwd=tmp_path,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        finally:
+            os.close(stdout)
+
+        assert result.returncode == 1
+        assert result.stderr == f"{_OUTPUT_FAILED_ERROR}\n"
+        assert [entry.name for entry in tmp_path.iterdir()] == files
 
     @pytest.mark.parametrize("command", _ENTRY_POINTS)
     def test_subprocess_reports_unwritable_output_safely(self, tmp_path, command):

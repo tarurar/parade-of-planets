@@ -176,8 +176,17 @@ def _open_pty(columns: int, rows: int) -> tuple[int, int]:
     return controller, device
 
 
-def _relay(controller: int, terminal: VirtualTerminal, timeout: float) -> bool:
-    """Pass one read of program output to the terminal. Return False once the program side is closed."""
+def _never() -> bool:
+    return False
+
+
+def _relay(
+    controller: int, terminal: VirtualTerminal, timeout: float, *, cancelled: Callable[[], bool] = _never
+) -> bool:
+    """Pass one read of program output to the terminal. Return False once the program side is closed.
+
+    A reply waits for room among typing that the program has not read, unless ``cancelled``.
+    """
     readable, _, _ = select.select([controller], [], [], max(timeout, 0))
     if not readable:
         return True
@@ -188,8 +197,11 @@ def _relay(controller: int, terminal: VirtualTerminal, timeout: float) -> bool:
     if not output:
         return False
     replies = terminal.feed(output)
-    if replies:
-        os.write(controller, replies)
+    while replies:
+        if select.select([], [controller], [], _POLL_INTERVAL)[1]:
+            replies = replies[os.write(controller, replies) :]
+        elif cancelled():
+            break
     return True
 
 
@@ -361,12 +373,11 @@ class TerminalDevice:
 
     def __exit__(self, *exc_info: object) -> None:
         self._stop.set()
-        for helper in self._helpers:  # no thread may use a descriptor once it is closed
-            helper.join(0.01)
-            while helper.is_alive():
-                _flush(self.fd, termios.TCIFLUSH)  # makes room for typing that nobody reads
-                helper.join(0.01)
-        self._thread.join()
+        for thread in (*self._helpers, self._thread):  # no thread may use a descriptor once it is closed
+            thread.join(0.01)
+            while thread.is_alive():
+                _flush(self.fd, termios.TCIFLUSH)  # makes room for typing and replies that nobody reads
+                thread.join(0.01)
         os.close(self.fd)
         os.close(self._controller)
 
@@ -414,11 +425,9 @@ class TerminalDevice:
 
     def _serve(self) -> None:
         while not self._stop.is_set():
-            _relay(self._controller, self.terminal, _QUIET)
-        while _relay_available(self._controller, self.terminal):
+            self._relay_output()
+        while select.select([self._controller], [], [], _QUIET)[0] and self._relay_output():
             pass
 
-
-def _relay_available(controller: int, terminal: VirtualTerminal) -> bool:
-    readable, _, _ = select.select([controller], [], [], _QUIET)
-    return bool(readable) and _relay(controller, terminal, 0)
+    def _relay_output(self) -> bool:
+        return _relay(self._controller, self.terminal, _QUIET, cancelled=self._stop.is_set)

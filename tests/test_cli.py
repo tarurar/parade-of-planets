@@ -84,6 +84,13 @@ def _written_files(directory: Path) -> bytes:
     return b"".join(path.read_bytes() for path in sorted(directory.rglob("*")) if path.is_file())
 
 
+def closed_pipe() -> int:
+    """The writing end of a pipe that nobody reads any more."""
+    reading, writing = os.pipe()
+    os.close(reading)
+    return writing
+
+
 def _launch(entry_point: str, arguments: list[str], workspace: Path, stdin: str | None = None) -> Launch:
     workspace.mkdir(parents=True, exist_ok=True)
     environment = {
@@ -153,6 +160,26 @@ class TestHelp:
 
         options = set(re.findall(r"(?<![\w-])--?[a-z][\w-]*", launch.stdout))
         assert options == {"-h", "--help"}
+
+    @pytest.mark.parametrize("arguments", [["--help"], ["read", "--help"]], ids=["overview", "command"])
+    def test_closed_output_pipe_is_reported_without_details(self, entry_point, tmp_path, arguments):
+        stdout = closed_pipe()
+        try:
+            completed = subprocess.run(
+                [*ENTRY_POINTS[entry_point](), *arguments],
+                cwd=tmp_path,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        finally:
+            os.close(stdout)
+
+        assert completed.returncode == 1
+        assert completed.stderr == "Unexpected failure. The observatory stopped.\n"
 
 
 class TestFailedLaunch:

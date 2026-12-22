@@ -15,6 +15,7 @@ calculation at most once.
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import os
 import select
 import signal
@@ -22,12 +23,12 @@ import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from types import FrameType
+from types import FrameType, ModuleType
 from typing import Any
 
 import pytest
 
-from parade import observatory
+from parade import cli, observatory
 from parade.cli import _TerminationGuard, main
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal, WindowsTerminalBackend
 from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FakeKernel32, key_event
@@ -166,6 +167,19 @@ def termination_requests() -> Iterator[list[int]]:
         signal.signal(sig, handler)
 
 
+@pytest.fixture
+def cli_with_ctrl_break(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """The command line as loaded where Ctrl-Break sends a signal. Elsewhere than on Windows, SIGUSR1 stands in."""
+    if not hasattr(signal, "SIGBREAK"):
+        monkeypatch.setattr(signal, "SIGBREAK", signal.SIGUSR1, raising=False)
+    spec = importlib.util.spec_from_file_location("cli_with_ctrl_break", cli.__file__)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)  # its dataclasses look their module up
+    spec.loader.exec_module(module)
+    return module
+
+
 def _fail(normalized_constant_bytes: bytes, epoch: int, **kwargs: object) -> bytes:
     raise RuntimeError(f"{SENTINEL}: {normalized_constant_bytes.decode()}")
 
@@ -297,6 +311,28 @@ class TestTerminationRequest:
         assert termination_requests == []
         signal.raise_signal(signal.SIGHUP)
         assert termination_requests == [signal.SIGHUP]
+
+    def test_ctrl_break_restores_the_terminal_and_its_earlier_handler(self, capsys, cli_with_ctrl_break):
+        class _CtrlBreakBackend(FakeTerminalBackend):
+            def read_key(self, timeout: float | None = None) -> str | None:
+                signal.raise_signal(signal.SIGBREAK)
+                return super().read_key(timeout)
+
+        backend = _CtrlBreakBackend(keys=keystrokes(*ENTRIES["interpret"]))
+        requests: list[int] = []
+        previous = signal.signal(signal.SIGBREAK, lambda signum, frame: requests.append(signum))
+        try:
+            status = cli_with_ctrl_break.main(["interpret"], terminal=lambda: backend)
+            during = list(requests)
+            signal.raise_signal(signal.SIGBREAK)
+        finally:
+            signal.signal(signal.SIGBREAK, previous)
+
+        assert status == 128 + signal.SIGBREAK
+        assert capsys.readouterr().err == OBSERVATION_CANCELLED
+        assert backend.requests == RESTORED
+        assert during == []
+        assert requests == [signal.SIGBREAK]
 
 
 @pytest.mark.usefixtures("epoch_calculations")
@@ -941,7 +977,8 @@ class TestReadThatCannotMakeTheTerminalBlockAgain:
             duplicate = os.dup(device.fd)
             before = real_fcntl(device.fd, fcntl.F_GETFL)
             monkeypatch.setattr(fcntl, "fcntl", disturb_before_blocking_again)
-            device.type_when_shown("Orbital model: ", "0")
+            # Ctrl-D ends the input if the read is never disturbed, so the test then fails instead of waiting forever.
+            device.type_when_shown("Orbital model: ", "0\x04")
             ended = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
             after = [real_fcntl(fd, fcntl.F_GETFL) for fd in (device.fd, duplicate)]
             os.close(duplicate)
@@ -1151,6 +1188,32 @@ class TestTypingLeftUnreadAtAPosixTerminal:
         assert lflag & termios.ICANON
         assert_protected_requests(terminal.alternate_screen_requests)
         assert terminal.normal_screen == ""
+
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="needs a pseudo-terminal that holds back what it cannot pass on"
+    )
+    def test_typing_beyond_what_the_terminal_passes_on_never_reaches_the_next_program(self, capsys, monkeypatch):
+        flood = b"\rstarling\r" * 736  # 7360 bytes; Linux passes on at most 4095 at a time
+        terminal = VirtualTerminal("supported", normal_screen=SHELL)
+
+        with TerminalDevice(terminal) as device:
+
+            def flood_and_request_termination(*args: object, **kwargs: object) -> bytes:
+                device.type(flood)
+                assert select.select([device.fd], [], [], 2.0)[0]
+                return _request_termination(b"", 2026)
+
+            monkeypatch.setattr(observatory, "derive_epoch_key", flood_and_request_termination)
+            device.type_when_shown("Orbital model: ", INTERPRET_TYPED)
+            status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            unread = device.read_input(0.2)
+            lflag = termios.tcgetattr(device.fd)[3]
+
+        assert status == 143
+        assert capsys.readouterr().err == OBSERVATION_CANCELLED
+        assert unread == b""
+        assert lflag & termios.ECHO
+        assert terminal.normal_screen == SHELL
 
     def test_typing_after_hidden_input_is_lost_never_reaches_the_next_program(self, capsys):
         terminal = VirtualTerminal("supported")

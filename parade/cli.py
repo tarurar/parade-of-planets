@@ -14,6 +14,7 @@ system and on an unexpected failure.
 from __future__ import annotations
 
 import contextlib
+import os
 import signal
 import sys
 import textwrap
@@ -29,7 +30,7 @@ _LAUNCH_FAILED = 2
 _OBSERVATION_FAILED = 1
 _OBSERVATION_CANCELLED = 130
 _TERMINATION_SIGNALS: tuple[int, ...] = tuple(
-    sig for name in ("SIGTERM", "SIGHUP", "SIGQUIT") if (sig := getattr(signal, name, None)) is not None
+    sig for name in ("SIGTERM", "SIGHUP", "SIGQUIT", "SIGBREAK") if (sig := getattr(signal, name, None)) is not None
 )
 _GUARDED_SIGNALS: tuple[int, ...] = (*_TERMINATION_SIGNALS, signal.SIGINT)
 
@@ -243,9 +244,23 @@ def _fill(paragraph: str) -> str:
 
 
 def _show(text: str) -> int:
-    sys.stdout.write(text)
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError:  # A closed pipe is a BrokenPipeError, but on Windows it can be another OSError.
+        discard_unwritten_output()
+        raise
     return 0
+
+
+def discard_unwritten_output() -> None:
+    """Send what standard output refused to the null device, or Python would fail on it again while exiting."""
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    try:
+        with contextlib.suppress(AttributeError, OSError):
+            os.dup2(devnull, sys.stdout.fileno())
+    finally:
+        os.close(devnull)
 
 
 def _report(message: str, status: int) -> int:
