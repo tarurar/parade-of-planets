@@ -165,18 +165,23 @@ def workspace(tmp_path: Path) -> Path:
     return home
 
 
+@pytest.fixture
+def real_derive_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[bytes, int]]:
+    calls: list[tuple[bytes, int]] = []
+    real_derive = observatory.derive_epoch_key
+
+    def spy_derive(normalized_constant_bytes: bytes, epoch: int, *, orbital_model: str | int = "02") -> bytes:
+        calls.append((normalized_constant_bytes, epoch))
+        return real_derive(normalized_constant_bytes, epoch, orbital_model=orbital_model)
+
+    monkeypatch.setattr(observatory, "derive_epoch_key", spy_derive)
+    return calls
+
+
 class TestReferenceRetryWithRealArgon2:
     def test_bad_2027_rejects_without_deriving_2027_or_quoting_input(
-        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+        self, capsys: pytest.CaptureFixture[str], real_derive_calls: list[tuple[bytes, int]]
     ) -> None:
-        calls: list[tuple[bytes, int]] = []
-        real_derive = observatory.derive_epoch_key
-
-        def spy_derive(normalized_constant_bytes: bytes, epoch: int, *, orbital_model: str | int = "02") -> bytes:
-            calls.append((normalized_constant_bytes, epoch))
-            return real_derive(normalized_constant_bytes, epoch, orbital_model=orbital_model)
-
-        monkeypatch.setattr(observatory, "derive_epoch_key", spy_derive)
         keys = keystrokes("02", "2026", CAFE_UNDER_STARS, "24,9,9", "16,31")
 
         screen, output, _ = _run_read(capsys, keys, ending=EOFError)
@@ -189,20 +194,12 @@ class TestReferenceRetryWithRealArgon2:
             f"Phases for epoch 2027: 16,31\n{_impossible(2)}"
             "Phases for epoch 2027: "
         )
-        assert calls == [(CAFE_UNDER_STARS.encode(), 2026)]
+        assert real_derive_calls == [(CAFE_UNDER_STARS.encode(), 2026)]
         assert output == ""
 
     def test_2026_then_bad_2027_retries_and_advances_once(
-        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+        self, capsys: pytest.CaptureFixture[str], real_derive_calls: list[tuple[bytes, int]]
     ) -> None:
-        calls: list[tuple[bytes, int]] = []
-        real_derive = observatory.derive_epoch_key
-
-        def spy_derive(normalized_constant_bytes: bytes, epoch: int, *, orbital_model: str | int = "02") -> bytes:
-            calls.append((normalized_constant_bytes, epoch))
-            return real_derive(normalized_constant_bytes, epoch, orbital_model=orbital_model)
-
-        monkeypatch.setattr(observatory, "derive_epoch_key", spy_derive)
         keys = [*keystrokes("02", "2026", CAFE_UNDER_STARS, "24,9,9", "16,31", "16,25,4", ""), "ENTER"]
 
         screen, output, backend = _run_read(capsys, keys)
@@ -220,7 +217,7 @@ class TestReferenceRetryWithRealArgon2:
         assert screen.count("Epoch: ") == 1
         assert screen.count("Gravitational constant: ") == 1
         assert _result_lines(screen) == ['Epoch 2026    "cat"', 'Epoch 2027    "cat"']
-        assert calls == [(CAFE_UNDER_STARS.encode(), 2026), (CAFE_UNDER_STARS.encode(), 2027)]
+        assert real_derive_calls == [(CAFE_UNDER_STARS.encode(), 2026), (CAFE_UNDER_STARS.encode(), 2027)]
         assert list(backend.keys) == []
         assert output == ""
         assert EPOCH_REMINDER not in screen

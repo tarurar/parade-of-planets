@@ -372,8 +372,18 @@ class TestCrossPlatformSessionsRelease:
         status, screen, outside, on_alt, hidden = _run_fake_cli("observe", capsys, keys)
 
         assert status == 0
-        assert "Celestial body: \n" in screen
-        assert "Epoch 2026    Cycle 1    Phase 24" in screen
+        assert screen == (
+            "Use a different epoch for each new constellation observed with the same gravitational constant.\n"
+            "Orbital model: 02\n"
+            "Epoch: 2026\n"
+            "Cycle: 1\n"
+            "Gravitational constant: \n"
+            "Confirm gravitational constant: \n"
+            "Celestial body: \n"
+            "Observation results\n\n"
+            "Epoch 2026    Cycle 1    Phase 24\n\n"
+            "Press Enter to exit"
+        )
         _assert_no_constant_disclosed(screen + outside)
         assert outside == ""
         assert not on_alt

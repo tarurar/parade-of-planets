@@ -24,7 +24,7 @@ jobs:
             cov_fail_under: 90
           - os: windows-latest
             expected_platform: win32
-            # POSIX termios/fcntl backend (~21.7% of parade/) cannot run on win32;
+            # POSIX-only termios/fcntl code (~19% of parade/) cannot run on win32;
             # full >=90% combined coverage is enforced in the release-gate job.
             cov_fail_under: 75
     steps:
