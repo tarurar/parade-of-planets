@@ -181,6 +181,22 @@ class TestHelp:
         assert completed.returncode == 1
         assert completed.stderr == "Unexpected failure. The observatory stopped.\n"
 
+    def test_closed_stdout_fd_after_startup_exits_without_shutdown_error(self, tmp_path):
+        script = "import os, sys; from parade.cli import main; os.close(1); sys.exit(main(['--help']))"
+
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=tmp_path,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+        assert completed.returncode == 1
+        assert completed.stderr == "Unexpected failure. The observatory stopped.\n"
+
 
 class TestFailedLaunch:
     @pytest.mark.parametrize("arguments", [[], *FAILED_LAUNCHES])

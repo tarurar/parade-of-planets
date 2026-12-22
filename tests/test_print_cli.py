@@ -1,3 +1,4 @@
+import io
 import os
 import shutil
 import subprocess
@@ -407,6 +408,35 @@ class TestPrintEntryPoints:
         assert excinfo.value.code == 1
         assert captured.err == "Unable to write to standard output.\n"
         assert "Traceback" not in captured.err
+
+    def test_closed_stdout_stream_reports_safe_output_failure(self, capsys, monkeypatch):
+        closed_stream = io.StringIO()
+        closed_stream.close()
+        monkeypatch.setattr(sys, "stdout", closed_stream)
+
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--help"])
+
+        captured = capsys.readouterr()
+        assert excinfo.value.code == 1
+        assert captured.err == "Unable to write to standard output.\n"
+        assert "Traceback" not in captured.err
+
+    def test_closed_stdout_fd_after_startup_exits_without_shutdown_error(self, tmp_path):
+        script = "import os; from parade.print.cli import main; os.close(1); main(['--help'])"
+
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=tmp_path,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 1
+        assert result.stderr == "Unable to write to standard output.\n"
+        assert "Traceback" not in result.stderr
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX preexec_fn closes fd 1 before Python initializes stdout")
     @pytest.mark.parametrize("command", _ENTRY_POINTS)

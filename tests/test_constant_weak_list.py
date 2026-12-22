@@ -84,6 +84,14 @@ class TestBundledWeakList:
         assert CAFE_COMPOSED not in COMMON_WEAK_CONSTANTS
 
 
+class _ForbiddenLookup:
+    def __init__(self, reason: str) -> None:
+        self._reason = reason
+
+    def __contains__(self, item: object) -> bool:
+        raise AssertionError(self._reason)
+
+
 class TestNewConstantWeakList:
     @pytest.mark.parametrize("phrase", sorted(COMMON_WEAK_CONSTANTS))
     @pytest.mark.usefixtures("no_network")
@@ -127,11 +135,9 @@ class TestNewConstantWeakList:
         assert validate_new_gravitational_constant(phrase) == phrase
 
     def test_unassigned_code_point_stops_before_weak_list_check(self, monkeypatch):
-        class _ForbiddenLookup:
-            def __contains__(self, item: object) -> bool:
-                raise AssertionError("weak list consulted before Unicode check")
-
-        monkeypatch.setattr(weak_constants, "COMMON_WEAK_CONSTANTS", _ForbiddenLookup())
+        monkeypatch.setattr(
+            weak_constants, "COMMON_WEAK_CONSTANTS", _ForbiddenLookup("weak list consulted before Unicode check")
+        )
 
         with pytest.raises(UnsupportedUnicodeError):
             validate_new_gravitational_constant("password12345678\u0378")
@@ -185,11 +191,9 @@ class TestNewObservationWeakList:
 
 class TestReadingIgnoresWeakList:
     def test_normalization_never_consults_weak_list(self, monkeypatch):
-        class _ForbiddenLookup:
-            def __contains__(self, item: object) -> bool:
-                raise AssertionError("weak list consulted during normalization")
-
-        monkeypatch.setattr(weak_constants, "COMMON_WEAK_CONSTANTS", _ForbiddenLookup())
+        monkeypatch.setattr(
+            weak_constants, "COMMON_WEAK_CONSTANTS", _ForbiddenLookup("weak list consulted during normalization")
+        )
 
         assert normalize_gravitational_constant("correct horse battery staple") == b"correct horse battery staple"
 

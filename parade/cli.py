@@ -255,10 +255,18 @@ def _show(text: str) -> int:
 
 def discard_unwritten_output() -> None:
     """Send what standard output refused to the null device, or Python would fail on it again while exiting."""
-    devnull = os.open(os.devnull, os.O_WRONLY)
+    if sys.stdout is None:
+        return
     try:
-        with contextlib.suppress(AttributeError, OSError):
-            os.dup2(devnull, sys.stdout.fileno())
+        target = sys.stdout.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except (AttributeError, OSError, ValueError):
+        return
+    if devnull == target:
+        return
+    try:
+        with contextlib.suppress(OSError):
+            os.dup2(devnull, target)
     finally:
         os.close(devnull)
 

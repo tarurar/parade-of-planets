@@ -101,7 +101,7 @@ def _show(text: str) -> None:
         sys.exit(1)
     try:
         print(text, end="", flush=True)
-    except OSError:
+    except (OSError, ValueError):
         discard_unwritten_output()
         print(_OUTPUT_FAILED, file=sys.stderr)
         sys.exit(1)
