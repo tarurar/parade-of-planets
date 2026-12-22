@@ -274,8 +274,14 @@ class TestScrollNavigation:
         ]
         assert backend.erasures == 7
 
-    @pytest.mark.parametrize("cols", [24, 19], ids=["24x8", "19x8"])
-    def test_narrow_terminal_wraps_long_rows_and_scrolls_within_height(self, cols: int) -> None:
+    @pytest.mark.parametrize(
+        ("cols", "statuses"),
+        [
+            pytest.param(24, [f"Showing {row}-{row} of 4 {SCROLL_HINT}\n" for row in (1, 2, 4, 3, 1)], id="24x8"),
+            pytest.param(19, ["1-1/4\n", "2-2/4\n", "4-4/4\n", "3-3/4\n", "1-1/4\n"], id="19x8"),
+        ],
+    )
+    def test_narrow_terminal_wraps_long_rows_and_scrolls_within_height(self, cols: int, statuses: list[str]) -> None:
         rows = [
             'Epoch 2026    " abcdefghij "',
             'Epoch 2027    "klmnopqrstuv"',
@@ -292,14 +298,9 @@ class TestScrollNavigation:
 
         pages = [*backend.pages, backend.visible_screen]
         assert len(pages) == 5
-        expected_rows = [0, 1, 3, 2, 0]
-        for page, row_index in zip(pages, expected_rows, strict=True):
+        for page, status in zip(pages, statuses, strict=True):
             assert len(_physical_lines(page, cols)) <= 8
-            if cols == 24:
-                assert SCROLL_HINT in page
-            else:
-                assert f"{row_index + 1}-{row_index + 1}/4" in page
-                assert "Press Enter to exit" in page
+            assert page.endswith(f"\n{status}Press Enter to exit")
         assert rows[0] in pages[0] and rows[1] not in pages[0]
         assert rows[1] in pages[1]
         assert rows[3] in pages[2]
@@ -465,14 +466,19 @@ class TestScrollNavigation:
         assert rows[0] in pages[0]
         assert pages[1] == "Resize terminal.\nPress Enter to exit"
 
-    def test_extremely_small_terminal_truncates_resize_hint_to_width(self) -> None:
+    @pytest.mark.parametrize(
+        ("cols", "hint"), [(2, "R"), (4, "Res"), (5, "Resi"), (6, "Resiz"), (7, "Resize"), (8, "Resize")]
+    )
+    def test_smallest_resize_hint_stays_on_the_only_row(self, cols: int, hint: str) -> None:
         rows = ['Epoch 2029    " abcdefghij "']
-        backend = FakeTerminalBackend(keys=["ENTER"], size=(4, 1))
+        console = FakeKernel32(events=_windows_key_events("\r"), window=(cols, 1), buffer_size=(cols, 1))
 
-        with ProtectedTerminal(backend) as terminal:
+        with ProtectedTerminal(WindowsTerminalBackend(console)) as terminal:
             show_observation_results(terminal, rows)
 
-        assert backend.visible_screen == "Resi"
+        buffer = console.created_buffers[0]
+        assert buffer.text == hint
+        assert buffer.cursor == (len(hint), 0)
 
     @pytest.mark.parametrize(("key", "error"), [("CTRL_C", KeyboardInterrupt), ("EOF", EOFError)])
     def test_cancelling_while_scrolling_stops_immediately(self, key: str, error: type[BaseException]) -> None:
@@ -702,6 +708,16 @@ def _send_and_expect(
     return target
 
 
+def _lose_alternate_screen(session: TerminalSession) -> None:
+    session.terminal.lose_alternate_screen()
+
+
+def _turn_echo_on(session: TerminalSession) -> None:
+    settings = session.input_settings()
+    settings[3] |= termios.ECHO
+    session.change_input_settings(settings)
+
+
 @pytest.fixture(params=list(ENTRY_POINTS))
 def parade(request: pytest.FixtureRequest) -> list[str]:
     return ENTRY_POINTS[request.param]()
@@ -776,14 +792,18 @@ class TestPosixPtyScrolling:
         assert list(workspace.rglob("*")) == []
 
     @pytest.mark.parametrize(
-        ("drop_mode", "diagnostic"),
+        ("drop_protection", "diagnostic"),
         [
-            pytest.param("alternate_screen", "Alternate screen lost during observation. Session stopped.", id="screen"),
-            pytest.param("hidden_input", "Hidden input lost during observation. Session stopped.", id="echo"),
+            pytest.param(
+                _lose_alternate_screen,
+                "Alternate screen lost during observation. Session stopped.",
+                id="screen",
+            ),
+            pytest.param(_turn_echo_on, "Hidden input lost during observation. Session stopped.", id="echo"),
         ],
     )
     def test_protection_loss_during_pty_scrolling_stops_without_leaking_results(
-        self, tmp_path: Path, drop_mode: str, diagnostic: str
+        self, tmp_path: Path, drop_protection: Callable[[TerminalSession], None], diagnostic: str
     ) -> None:
         workspace = tmp_path / "observer"
         workspace.mkdir()
@@ -808,12 +828,7 @@ class TestPosixPtyScrolling:
             session.wait_for(_shows_prompt("Phases for epoch 2036: ", shown))
             session.type("\r")
             session.wait_for(_shows_viewport(_expected_pty_viewport(expected_rows, 0, 3), 1))
-            if drop_mode == "alternate_screen":
-                terminal.lose_alternate_screen()
-            else:
-                settings = session.input_settings()
-                settings[3] |= termios.ECHO
-                session.change_input_settings(settings)
+            drop_protection(session)
             session.type("\x1b[F\r")
             status = session.wait()
 

@@ -6,6 +6,8 @@ import os
 import select
 import threading
 import time
+from collections import deque
+from collections.abc import Callable
 
 import pytest
 
@@ -19,6 +21,7 @@ PROMPT = "fictional prompt$ "
 ENTRY = "fictional-sentinel-phrase-42"
 FAULTS = ["refused", "ignored", "unreadable", "unconfirmed"]
 ACTIVE_REPORT = b"\x1b[?1049;1$y"
+FLOOD_SIZE = 250_000
 ALTERNATE_SCREEN_LOST = "Alternate screen lost during observation. Session stopped."
 HIDDEN_INPUT_LOST = "Hidden input lost during observation. Session stopped."
 INVALID_INPUT_MESSAGE = "Terminal input is not valid UTF-8. Check your terminal encoding and try again."
@@ -833,6 +836,231 @@ class TestAlternateScreenDuringTheObservation:
         assert not confirmed
 
 
+class _RecordingBackend(PosixTerminalBackend):
+    """Records what each ``read_key`` returns."""
+
+    def __init__(self, input_fd: int, output_fd: int, *, reply_timeout: float) -> None:
+        super().__init__(input_fd, output_fd, reply_timeout=reply_timeout)
+        self.keys: list[str | None] = []
+
+    def read_key(self, timeout: float | None = None) -> str | None:
+        key = super().read_key(timeout)
+        self.keys.append(key)
+        return key
+
+
+class _StartupTypist(VirtualTerminal):
+    """A terminal whose observer types around the reply to the startup query."""
+
+    def _answer_query(self) -> bytes:
+        reply = super()._answer_query()
+        starting = self.alternate_screen_requests.count(QUERY) == 1
+        return b"99\r" + reply + b"98\r" if starting else reply
+
+
+class TestTypingBeforeHiddenInput:
+    @pytest.mark.parametrize("echo_stays_on", [False, True], ids=["echo-off", "echo-disable-ignored"])
+    def test_startup_typing_never_answers_a_prompt(self, echo_stays_on):
+        terminal = _StartupTypist("supported", normal_screen=PROMPT)
+
+        with (
+            TerminalDevice(terminal) as device,
+            FaultyTermios("ignored", armed=lambda: echo_stays_on and QUERY not in terminal.alternate_screen_requests),
+            ProtectedTerminal(_backend(device)) as protected,
+        ):
+            device.type_when_shown("Orbital model: ", "02\r")
+            entry = protected.read_visible_line("Orbital model: ")
+
+        assert entry == "02"
+
+    def test_startup_query_keeps_no_typing(self):
+        with TerminalDevice(_StartupTypist("supported")) as device:
+            backend = _backend(device)
+            confirmed = backend.enter_alternate_screen()
+            termios.tcflush(device.fd, termios.TCIFLUSH)
+            key = backend.read_key(timeout=0.1)
+
+        assert confirmed
+        assert key is None
+
+    def test_typing_between_the_startup_query_and_hiding_is_discarded(self):
+        with TerminalDevice(VirtualTerminal("supported")) as device:
+            backend = _backend(device)
+            assert backend.enter_alternate_screen()
+            device.type(f"{ENTRY}\r")
+            waiting = select.select([device.fd], [], [], 2.0)[0]
+            assert backend.enable_hidden_input()
+            key = backend.read_key(timeout=0.1)
+
+        assert waiting
+        assert key is None
+
+    def test_typing_between_a_flush_and_echo_turning_off_is_discarded(self, monkeypatch):
+        real_tcsetattr = termios.tcsetattr
+        typed = False
+
+        def type_before_echo_turns_off(fd: int, when: int, settings: list[object]) -> None:
+            nonlocal typed
+            if when == termios.TCSAFLUSH:  # the kernel flushes first and changes the settings afterwards
+                termios.tcflush(fd, termios.TCIFLUSH)
+            if not typed:
+                typed = True
+                device.type(f"{ENTRY}\r")
+                select.select([fd], [], [], 2.0)
+            real_tcsetattr(fd, termios.TCSANOW, settings)
+
+        with TerminalDevice(VirtualTerminal()) as device:
+            monkeypatch.setattr(termios, "tcsetattr", type_before_echo_turns_off)
+            backend = _hidden_backend(device)
+            key = backend.read_key(timeout=0.1)
+
+        assert typed
+        assert key is None
+
+
+def _after_empty_read(monkeypatch: pytest.MonkeyPatch, fd: int, arrive: Callable[[], None]) -> list[bytes]:
+    """Flush ``fd`` just before its next read, so it comes back empty, and run ``arrive`` just after it."""
+    real_read = os.read
+    empty_reads: list[bytes] = []
+
+    def read(source: int, size: int) -> bytes:
+        if source != fd or empty_reads:
+            return real_read(source, size)
+        termios.tcflush(fd, termios.TCIFLUSH)
+        chunk = real_read(source, size)
+        empty_reads.append(chunk)
+        arrive()
+        assert select.select([fd], [], [], 2.0)[0]
+        return chunk
+
+    monkeypatch.setattr(os, "read", read)
+    return empty_reads
+
+
+class TestInputArrivingAfterAnEmptyRead:
+    @pytest.mark.parametrize("fresh", ["j", "y"])
+    def test_fresh_key_is_not_mistaken_for_the_end_of_input(self, monkeypatch, fresh):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            empty_reads = _after_empty_read(monkeypatch, device.fd, lambda: device.type(fresh))
+            device.type("x")
+            key = backend.read_key(timeout=1.0)
+
+        assert empty_reads == [b""]
+        assert key == fresh
+
+    def test_fresh_report_is_not_mistaken_for_a_hangup(self, monkeypatch):
+        with TerminalDevice(VirtualTerminal("supported")) as device:
+            backend = _protected_backend(device)
+            device.terminal.alt_screen_mode = "silent"
+            empty_reads = _after_empty_read(monkeypatch, device.fd, lambda: device.type(ACTIVE_REPORT))
+            device.type("x")
+            confirmed = backend.confirm_alternate_screen()
+
+        assert empty_reads == [b""]
+        assert confirmed
+
+
+class _Flood:
+    """An unfinished escape sequence of ``FLOOD_SIZE`` bytes, typed in the background until stopped."""
+
+    def __init__(self, device: TerminalDevice, *, first: Callable[[], None] = lambda: None) -> None:
+        self._device = device
+        self._first = first
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._type, daemon=True)
+        self.typed = 0
+
+    def __enter__(self) -> _Flood:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._stop.set()
+        while self._thread.is_alive():  # a full terminal keeps the last write waiting
+            termios.tcflush(self._device.fd, termios.TCIFLUSH)
+            self._thread.join(0.01)
+
+    def _type(self) -> None:
+        self._first()
+        self._device.type(b"\x1b[")
+        while self.typed < FLOOD_SIZE and not self._stop.is_set():
+            self._device.type(b"1" * 1000)
+            self.typed += 1000
+
+
+class TestOversizedEscapeSequence:
+    def test_read_key_returns_at_its_timeout_while_the_sequence_keeps_arriving(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            with _Flood(device) as flood:
+                started = time.monotonic()
+                key = backend.read_key(timeout=0.05)
+                elapsed = time.monotonic() - started
+                typed = flood.typed
+
+        assert key is None
+        assert elapsed < 0.3
+        assert typed < FLOOD_SIZE
+
+    def test_sequence_stays_one_key_across_timeouts(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            device.type(b"\x1b[" + b"1" * 50)
+            polls = [backend.read_key(timeout=0) for _ in range(20)]
+            device.type(b"~x")
+            keys = _read_keys(backend, 2)
+
+        assert polls == [None] * 20
+        assert keys == ["UNKNOWN", "x"]
+
+    def test_alternate_screen_loss_is_detected_before_the_sequence_ends(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            backend = PosixTerminalBackend(device.fd, device.fd, reply_timeout=1.0)
+
+            def lose_screen_once_prompted() -> None:
+                while not terminal.alternate_screen.endswith("Epoch: "):
+                    time.sleep(0.005)
+                terminal.lose_alternate_screen()
+
+            with (
+                ProtectedTerminal(backend, screen_check_interval=0.05) as protected,
+                _Flood(device, first=lose_screen_once_prompted) as flood,
+            ):
+                started = time.monotonic()
+                with pytest.raises(ProtectionLostError) as raised:
+                    protected.read_visible_line("Epoch: ")
+                elapsed = time.monotonic() - started
+                typed = flood.typed
+
+        assert str(raised.value) == ALTERNATE_SCREEN_LOST
+        assert elapsed < 1.0
+        assert typed < FLOOD_SIZE
+
+    def test_sequence_typed_ahead_of_a_report_is_read_in_linear_time(self):
+        controller, device = pty.openpty()
+        flood = b"\x1b[" + b"1" * 3 * FLOOD_SIZE + b"~x"
+        responder = threading.Thread(target=_answer_queries, args=(controller, [ACTIVE_REPORT, flood + ACTIVE_REPORT]))
+        responder.start()
+        backend = PosixTerminalBackend(device, device, reply_timeout=5.0)
+        assert backend.enter_alternate_screen()
+        assert backend.enable_hidden_input()
+        confirmed = backend.confirm_alternate_screen()
+
+        started = time.monotonic()
+        keys = _read_keys(backend, 2)
+        elapsed = time.monotonic() - started
+
+        responder.join()
+        os.close(device)
+        os.close(controller)
+        assert confirmed
+        assert keys == ["UNKNOWN", "x"]
+        assert elapsed < 2.0
+
+
 class TestHiddenInputDuringTheObservation:
     def test_hidden_input_is_confirmed_again(self):
         with TerminalDevice(VirtualTerminal()) as device:
@@ -945,6 +1173,26 @@ class TestProtectedEntryDuringTheObservation:
         assert elapsed < 1.0
         assert terminal.alternate_screen == "Epoch: "
         assert terminal.normal_screen == PROMPT
+
+    def test_echo_turned_on_during_the_idle_alternate_screen_query_stops_before_the_next_key(self):
+        class _EchoReturnsDuringIdleQuery(VirtualTerminal):
+            def _answer_query(self) -> bytes:
+                if self.alternate_screen.endswith("Gravitational constant: "):
+                    _turn_on(device.fd, termios.ECHO)
+                    return super()._answer_query() + ENTRY.encode()
+                return super()._answer_query()
+
+        terminal = _EchoReturnsDuringIdleQuery("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+            backend = _RecordingBackend(device.fd, device.fd, reply_timeout=1.0)
+            with ProtectedTerminal(backend) as protected:
+                with pytest.raises(ProtectionLostError) as raised:
+                    protected.read_hidden_line("Gravitational constant: ")
+                keys = list(backend.keys)
+
+        assert str(raised.value) == HIDDEN_INPUT_LOST
+        assert keys == [None, None, None]
 
     def test_split_utf8_across_350ms_arrives_intact_in_hidden_entry(self):
         terminal = VirtualTerminal("supported", normal_screen=PROMPT)
@@ -1065,15 +1313,17 @@ class TestProtectedEntryDuringTheObservation:
         assert iflag & termios.IXON
 
     @pytest.mark.skipif(not hasattr(termios, "IUCLC"), reason="IUCLC is not defined on this platform")
-    def test_iuclc_is_cleared_during_startup_type_ahead_and_restored_afterward(self):
+    def test_iuclc_is_cleared_during_mid_session_type_ahead_and_restored_afterward(self):
         controller, device = pty.openpty()
-        responder = threading.Thread(target=_answer_queries, args=(controller, [b"Cafe Under Stars\r" + ACTIVE_REPORT]))
+        replies: list[bytes | None] = [ACTIVE_REPORT, b"Cafe Under Stars\r" + ACTIVE_REPORT]
+        responder = threading.Thread(target=_answer_queries, args=(controller, replies))
         try:
             _turn_on_iflag(device, termios.IUCLC)
             responder.start()
             backend = PosixTerminalBackend(device, device, reply_timeout=1.0)
             assert backend.enter_alternate_screen()
             assert backend.enable_hidden_input()
+            assert backend.confirm_alternate_screen()
             keys: list[str] = []
             while (key := backend.read_key(timeout=0.2)) != "ENTER":
                 assert key is not None
@@ -1114,7 +1364,7 @@ class TestProtectedEntryDuringTheObservation:
         with TerminalDevice(VirtualTerminal("supported")) as device:
             backend = _backend(device)
             backend._unread = b"x"
-            backend._typed_ahead = b"secret"
+            backend._typed_ahead = deque(b"secret")
             backend._utf8_pending = b"\xc3"
             backend._escape_pending = b"\x1b["
             backend._escape_started = time.monotonic()
@@ -1123,7 +1373,7 @@ class TestProtectedEntryDuringTheObservation:
             backend.restore_input()
 
             assert backend._unread is None
-            assert backend._typed_ahead == b""
+            assert not backend._typed_ahead
             assert backend._utf8_pending == b""
             assert backend._escape_pending == b""
             assert backend._escape_started is None
@@ -1161,7 +1411,7 @@ class TestProtectedEntryDuringTheObservation:
 
         with TerminalDevice(terminal) as device:
             backend = _backend(device)
-            backend._typed_ahead = b"leaked"
+            backend._typed_ahead = deque(b"leaked")
             with (
                 FaultyTermios("refused", armed=lambda: QUERY in terminal.alternate_screen_requests),
                 pytest.raises(HiddenInputRequiredError),
@@ -1239,14 +1489,19 @@ class TestProtectedEntryDuringTheObservation:
                 return result
 
             monkeypatch.setattr(select, "select", flush_once)
+            wake_up = threading.Timer(0.25, device.type, args=("z",))  # ends a read that wrongly blocks
             device.type("x")
             started = time.monotonic()
-            first = backend.read_key(timeout=0.05)
+            wake_up.start()
+            try:
+                first = backend.read_key(timeout=0.05)
+            finally:
+                wake_up.cancel()
             elapsed = time.monotonic() - started
             device.type("y")
             second = backend.read_key(timeout=0.05)
 
         assert flushed
         assert first is None
-        assert elapsed < 0.5
+        assert elapsed < 0.25
         assert second == "y"

@@ -14,17 +14,21 @@ calculation at most once.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import signal
 import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from types import FrameType
+from typing import Any
 
 import pytest
 
 from parade import observatory
 from parade.cli import main
-from parade.terminal import PosixTerminalBackend, WindowsTerminalBackend
+from parade.terminal import PosixTerminalBackend, ProtectedTerminal, WindowsTerminalBackend
 from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FakeKernel32
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
 from tests.test_cli import EPOCH_REMINDER
@@ -39,6 +43,7 @@ if sys.platform != "win32":
         TerminalSession,
         VirtualTerminal,
         assert_protected_requests,
+        pty,
         termios,
     )
     from tests.test_posix_terminal import _turn_on
@@ -51,6 +56,7 @@ SENTINEL = "secret sentinel boom"
 TYPEAHEAD = "fictional-typeahead-42"
 OBSERVATION_CANCELLED = "Observation cancelled.\n"
 UNEXPECTED_FAILURE = "Unexpected failure. The observatory stopped.\n"
+HIDDEN_INPUT_REQUIRED = "Hidden input required. Run this command in a terminal that can hide input.\n"
 HIDDEN_INPUT_LOST = "Hidden input lost during observation. Session stopped.\n"
 COPY_CHECK_PROMPT = "Copy check (enter copied phases, or press Enter to skip): "
 RESULTS_FOOTER = "\nPress Enter to exit"
@@ -521,6 +527,229 @@ class TestFailedRestoration:
 INTERPRET_TYPED = f"02\r2026\r3\r{CONSTANT}\r9\r"
 
 
+@contextlib.contextmanager
+def _sigint_at(function: Callable[..., Any], line: int, *, after: Callable[..., Any] | None = None) -> Iterator[None]:
+    """Deliver Ctrl-C as ``function`` is about to run its ``line``-th line, or as it is entered if ``line`` is 0.
+
+    With ``after``, count only the lines that run once that function has returned.
+    """
+    armed = after is None
+    lines = 0
+    earlier = sys.gettrace()
+
+    def interrupt() -> None:
+        sys.settrace(None)
+        signal.raise_signal(signal.SIGINT)
+
+    def on_call(frame: FrameType, event: str, arg: object) -> Any:
+        if after is not None and frame.f_code is after.__code__:
+            return on_return
+        if frame.f_code is not function.__code__:
+            return None
+        if armed and line == 0:
+            interrupt()
+        return on_line
+
+    def on_return(frame: FrameType, event: str, arg: object) -> Any:
+        nonlocal armed
+        armed = armed or event == "return"
+        return on_return
+
+    def on_line(frame: FrameType, event: str, arg: object) -> Any:
+        nonlocal lines
+        if armed and event == "line":
+            lines += 1
+            if lines == line:
+                interrupt()
+        return on_line
+
+    sys.settrace(on_call)
+    try:
+        yield
+    finally:
+        interrupted = sys.gettrace() is None
+        sys.settrace(earlier)
+    assert interrupted
+
+
+@pytest.fixture
+def interrupting_ctrl_c() -> Iterator[None]:
+    """Make Ctrl-C raise ``KeyboardInterrupt`` even if pytest was started with it ignored, as in the background."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, previous)
+
+
+@pytest.mark.usefixtures("interrupting_ctrl_c")
+class TestCtrlCOutsideTheCleanupGuard:
+    @pytest.mark.parametrize(
+        ("function", "line", "after"),
+        [
+            pytest.param(ProtectedTerminal.__enter__, 1, ProtectedTerminal._protect, id="protected"),
+            pytest.param(ProtectedTerminal.__enter__, 2, ProtectedTerminal._protect, id="active"),
+            pytest.param(ProtectedTerminal._release, 2, None, id="leaving"),
+            pytest.param(ProtectedTerminal._release, 3, None, id="before-the-guard"),
+        ],
+    )
+    def test_session_restores_the_terminal_once(self, function, line, after):
+        backend = FakeTerminalBackend()
+
+        with (
+            pytest.raises(KeyboardInterrupt),
+            _sigint_at(function, line, after=after),
+            ProtectedTerminal(backend) as protected,
+        ):
+            protected.write("Phase 24")
+
+        assert backend.requests == RESTORED
+        assert not backend.on_alternate_screen
+        assert not backend.input_hidden
+
+
+@posix_only
+@pytest.mark.usefixtures("epoch_calculations")
+class TestCtrlCBetweenProtectionAndCleanup:
+    @pytest.mark.parametrize("line", [1, 2])
+    def test_just_after_the_protections_hold_restores_the_terminal(self, capsys, termination_requests, line):
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            before = termios.tcgetattr(device.fd)
+            with _sigint_at(ProtectedTerminal.__enter__, line, after=ProtectedTerminal._protect):
+                status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            after = termios.tcgetattr(device.fd)
+
+        assert status == 130
+        assert capsys.readouterr().err == OBSERVATION_CANCELLED
+        assert after == before
+        assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert termination_requests == []
+
+    @pytest.mark.parametrize(
+        ("function", "line"),
+        [
+            *((ProtectedTerminal.__exit__, line) for line in range(2)),
+            *((ProtectedTerminal._release, line) for line in range(5)),
+        ],
+        ids=lambda value: getattr(value, "__name__", str(value)),
+    )
+    def test_while_leaving_a_completed_observation_restores_the_terminal_once(
+        self, capsys, termination_requests, function, line
+    ):
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            before = termios.tcgetattr(device.fd)
+            device.type_when_shown("Orbital model: ", f"{INTERPRET_TYPED}\r")
+            with _sigint_at(function, line):
+                status = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            after = termios.tcgetattr(device.fd)
+
+        assert status == 130
+        assert capsys.readouterr().err == OBSERVATION_CANCELLED
+        assert after == before
+        assert_protected_requests(terminal.alternate_screen_requests)
+        signal.raise_signal(signal.SIGINT)
+        assert termination_requests == [signal.SIGINT]
+
+
+def _input_error() -> None:
+    raise termios.error(5, "Input/output error")
+
+
+@posix_only
+class TestInterruptedRefusalOfHiddenInput:
+    @pytest.mark.parametrize(
+        ("disturb", "status", "diagnostic"),
+        [
+            pytest.param(_input_error, 1, HIDDEN_INPUT_REQUIRED, id="input-error"),
+            pytest.param(lambda: signal.raise_signal(signal.SIGINT), 130, OBSERVATION_CANCELLED, id="ctrl-c"),
+        ],
+    )
+    def test_settings_not_restored_at_first_are_restored_on_leaving(
+        self, capsys, monkeypatch, termination_requests, disturb, status, diagnostic
+    ):
+        real_tcsetattr = termios.tcsetattr
+        echo_off_requests = 0
+        disturbances = 0
+
+        def keep_echo_and_disturb_restoration(fd: int, when: int, settings: list[Any]) -> None:
+            nonlocal echo_off_requests, disturbances
+            if not settings[3] & termios.ECHO:
+                echo_off_requests += 1
+                if echo_off_requests > 1:  # the first belongs to the alternate screen query
+                    settings = [*settings[:3], settings[3] | termios.ECHO, *settings[4:]]
+            elif echo_off_requests > 1 and not disturbances:
+                disturbances += 1
+                disturb()
+            real_tcsetattr(fd, when, settings)
+
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+            before = termios.tcgetattr(device.fd)
+            monkeypatch.setattr(termios, "tcsetattr", keep_echo_and_disturb_restoration)
+            ended = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            after = termios.tcgetattr(device.fd)
+
+        assert disturbances == 1
+        assert ended == status
+        assert capsys.readouterr().err == diagnostic
+        assert after == before
+        assert terminal.alternate_screen_requests == [ENTER, QUERY, LEAVE]
+        assert termination_requests == []
+
+
+@posix_only
+class TestSignalWhileTheGuardChangesHandlers:
+    @pytest.mark.parametrize("changed", range(1, 9))
+    def test_every_earlier_handler_is_back(self, capsys, monkeypatch, termination_requests, changed):
+        guarded = [signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGINT]
+        earlier = [signal.getsignal(sig) for sig in guarded]
+        real_signal = signal.signal
+        changes = 0
+
+        def interrupt_after_change(signum: int, handler: Any) -> Any:
+            nonlocal changes
+            previous = real_signal(signum, handler)
+            changes += 1
+            if changes == changed:  # four handlers are installed, then four are put back
+                signal.raise_signal(signal.SIGTERM if changed <= 4 else signal.SIGINT)
+            return previous
+
+        monkeypatch.setattr(signal, "signal", interrupt_after_change)
+
+        main(["interpret"], terminal=FakeTerminalBackend)
+
+        assert changes >= changed
+        assert [signal.getsignal(sig) for sig in guarded] == earlier
+
+    def test_ctrl_c_just_after_registration_cancels_before_touching_the_terminal(
+        self, capsys, monkeypatch, termination_requests
+    ):
+        real_signal = signal.signal
+        interrupted = False
+
+        def interrupt_after_registration(signum: int, handler: Any) -> Any:
+            nonlocal interrupted
+            previous = real_signal(signum, handler)
+            if signum == signal.SIGINT and not interrupted:
+                interrupted = True
+                signal.raise_signal(signal.SIGINT)
+            return previous
+
+        monkeypatch.setattr(signal, "signal", interrupt_after_registration)
+        backend = FakeTerminalBackend()
+
+        ended = _end(capsys, "interpret", backend)
+
+        assert (ended.status, ended.stderr) == (130, OBSERVATION_CANCELLED)
+        assert backend.requests == []
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGINT):
+            signal.raise_signal(sig)
+        assert termination_requests == [signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGINT]
+
+
 @posix_only
 @pytest.mark.usefixtures("termination_requests")
 class TestTypingLeftUnreadAtAPosixTerminal:
@@ -775,6 +1004,24 @@ class TestRealTerminal:
         assert run.lflag & termios.ECHO
         assert run.lflag & termios.ICANON
         assert _files(workspace) == {}
+
+    def test_session_that_cannot_open_its_output_file_closes_the_pseudo_terminal(self, tmp_path, monkeypatch):
+        real_openpty = pty.openpty
+        opened: list[int] = []
+
+        def openpty() -> tuple[int, int]:
+            opened.extend(real_openpty())
+            return opened[0], opened[1]
+
+        monkeypatch.setattr(pty, "openpty", openpty)
+
+        with pytest.raises(IsADirectoryError):
+            TerminalSession(MODULE_PARADE, VirtualTerminal(), cwd=tmp_path, stdout=tmp_path)
+
+        assert len(opened) == 2
+        for fd in opened:
+            with pytest.raises(OSError, match="Bad file descriptor"):
+                os.fstat(fd)
 
     def test_session_input_settings_detect_child_that_exits_without_restoring_echo(self, tmp_path):
         argv = [

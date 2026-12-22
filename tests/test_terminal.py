@@ -476,6 +476,22 @@ class TestLostProtection:
         assert str(raised.value) == HIDDEN_INPUT_LOST_MESSAGE
         assert list(backend.keys) == ["t"]
 
+    def test_hidden_input_lost_during_the_idle_alternate_screen_check_stops_before_the_next_key(self):
+        class _EchoReturnsDuringIdleCheck(FakeTerminalBackend):
+            def confirm_alternate_screen(self) -> bool:
+                if self.screen and self.keys[0] == "t":  # the idle polls before the key are over
+                    self.lose(HIDDEN_INPUT_LOST)
+                return super().confirm_alternate_screen()
+
+        backend = _EchoReturnsDuringIdleCheck(keys=[IDLE_POLL] * 3 + ["t", "ENTER"])
+
+        with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(backend) as terminal:
+            terminal.read_hidden_line("Gravitational constant: ")
+
+        assert str(raised.value) == HIDDEN_INPUT_LOST_MESSAGE
+        assert list(backend.keys) == ["t", "ENTER"]
+        assert backend.unprotected_reads == 0
+
     @pytest.mark.parametrize(
         ("flags", "expected"),
         [
@@ -772,6 +788,21 @@ class TestWindowsReadKey:
         assert console.units_read == 0
         assert console.shows_original_buffer
         assert console.input_mode == DEFAULT_INPUT_MODE
+
+    def test_input_mode_the_console_first_refuses_to_restore_is_restored_on_leaving(self):
+        class _RefusesFirstRestoration(FakeKernel32):
+            def SetConsoleMode(self, handle: int, mode: int) -> int:
+                self.restores_input_mode = self.set_mode_calls.count(DEFAULT_INPUT_MODE) > 0
+                return super().SetConsoleMode(handle, mode)
+
+        console = _RefusesFirstRestoration(disables_echo=False)
+
+        with pytest.raises(HiddenInputRequiredError), ProtectedTerminal(WindowsTerminalBackend(console)):
+            pass
+
+        assert console.set_mode_calls.count(DEFAULT_INPUT_MODE) == 2
+        assert console.input_mode == DEFAULT_INPUT_MODE
+        assert console.shows_original_buffer
 
     def test_failed_flush_still_restores_input_mode_and_raises(self):
         console = FakeKernel32(flushes_input=False)

@@ -188,6 +188,57 @@ class TestFailedLaunch:
         assert SENTINEL.encode() not in launch.written
 
 
+@pytest.fixture
+def broken_argon2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make a mandatory dependency fail on import in every process the test launches."""
+    modules = tmp_path / "broken"
+    modules.mkdir()
+    (modules / "_argon2_cffi_bindings.py").write_text(f"raise ImportError({SENTINEL!r})\n")
+    monkeypatch.setenv("PYTHONPATH", str(modules))
+
+
+@pytest.mark.usefixtures("broken_argon2")
+class TestBrokenDependency:
+    @pytest.mark.parametrize(
+        ("arguments", "usage"),
+        [
+            (["--help"], "usage: parade <command>\n"),
+            *(([name, "--help"], f"usage: parade {name}\n") for name in COMMANDS),
+        ],
+    )
+    def test_help_still_works(self, entry_point, tmp_path, arguments, usage):
+        launch = _launch(entry_point, arguments, tmp_path / "observer")
+
+        assert (launch.returncode, launch.stderr) == (0, "")
+        assert launch.stdout.startswith(usage)
+
+    @pytest.mark.parametrize(
+        ("arguments", "diagnostic"),
+        [
+            (
+                ["--constant", SENTINEL],
+                "Unknown command or option. Run 'parade --help' to see the observation commands.\n",
+            ),
+            (
+                ["observe", SENTINEL],
+                "Observation commands take no arguments. "
+                "The observatory asks for each entry in a protected terminal session.\n",
+            ),
+        ],
+    )
+    def test_rejected_arguments_are_explained_as_usual(self, entry_point, tmp_path, arguments, diagnostic):
+        launch = _launch(entry_point, arguments, tmp_path / "observer")
+
+        assert (launch.returncode, launch.stdout, launch.stderr) == (2, "", diagnostic)
+
+    @pytest.mark.parametrize("command", COMMANDS)
+    def test_observation_stops_without_a_traceback(self, entry_point, tmp_path, command):
+        launch = _launch(entry_point, [command], tmp_path / "observer")
+
+        assert (launch.returncode, launch.stdout) == (1, "")
+        assert launch.stderr == "Unexpected failure. The observatory stopped.\n"
+
+
 class TestEntryPointsAgree:
     @pytest.mark.parametrize("arguments", [[], *HELP_INVOCATIONS, *FAILED_LAUNCHES, *[[c] for c in COMMANDS]])
     def test_installed_command_and_module_behave_alike(self, tmp_path, arguments):

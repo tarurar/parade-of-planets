@@ -244,8 +244,9 @@ class TerminalSession:
         self.terminal = terminal
         self._controller, self._device = _open_pty(columns, rows)
         self._closed = False
-        output = None if stdout is None else stdout.open("wb")
+        output: IO[bytes] | None = None
         try:
+            output = None if stdout is None else stdout.open("wb")
             self._process = subprocess.Popen(
                 list(argv),
                 stdin=_input_source(stdin, self._device),
