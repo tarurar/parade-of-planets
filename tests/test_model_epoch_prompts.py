@@ -192,7 +192,7 @@ class TestOrbitalModel:
 
 
 class TestEpoch:
-    @pytest.mark.parametrize("command", COMMANDS)
+    @pytest.mark.parametrize("command", ["observe", "interpret", "read"])
     @pytest.mark.parametrize(("entry", "epoch"), [("0001", 1), ("1", 1), ("9999", 9999)])
     def test_first_and_last_epochs_complete_an_observation(self, capsys, epoch_calculations, command, entry, epoch):
         entries, first_row = _boundary_entries(command, epoch)
@@ -200,13 +200,28 @@ class TestEpoch:
         session = _session(capsys, command, [*keystrokes("02", entry, *entries), "ENTER"])
 
         assert session.screen.startswith(f"{OPENING[command]}Orbital model: 02\nEpoch: {entry}\n")
-        if command == "chart":
-            assert f"Constellation for epoch {epoch:04d}: \n{first_row}" in session.screen
-            ending = RESULTS_FOOTER if epoch == 9999 else f"Constellation for epoch {epoch + 1:04d}: \n"
-            assert session.screen.endswith(ending)
-        else:
-            assert f"Observation results\n\n{first_row}" in session.screen
-            assert session.screen.endswith(RESULTS_FOOTER)
+        assert f"Observation results\n\n{first_row}" in session.screen
+        assert session.screen.endswith(RESULTS_FOOTER)
+        assert epoch_calculations == [epoch]
+
+    @pytest.mark.parametrize(
+        ("entry", "epoch", "expected_ending"),
+        [
+            pytest.param("0001", 1, "Constellation for epoch 0002: \n", id="0001"),
+            pytest.param("1", 1, "Constellation for epoch 0002: \n", id="1"),
+            pytest.param("9999", 9999, RESULTS_FOOTER, id="9999"),
+        ],
+    )
+    def test_first_and_last_epochs_complete_a_chart_session(
+        self, capsys, epoch_calculations, entry, epoch, expected_ending
+    ):
+        entries, first_row = _boundary_entries("chart", epoch)
+
+        session = _session(capsys, "chart", [*keystrokes("02", entry, *entries), "ENTER"])
+
+        assert session.screen.startswith(f"{OPENING['chart']}Orbital model: 02\nEpoch: {entry}\n")
+        assert f"Constellation for epoch {epoch:04d}: \n{first_row}" in session.screen
+        assert session.screen.endswith(expected_ending)
         assert epoch_calculations == [epoch]
 
     @pytest.mark.parametrize(

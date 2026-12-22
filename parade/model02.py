@@ -9,6 +9,8 @@ from argon2.exceptions import HashingError
 from argon2.low_level import Type, error_to_str, hash_secret_raw
 
 from parade.catalog import CONSTELLATION_CATALOG
+from parade.errors import MAX_EPOCH as MAX_EPOCH
+from parade.errors import MIN_EPOCH as MIN_EPOCH
 from parade.errors import InsufficientMemoryError as InsufficientMemoryError
 from parade.errors import InvalidCycleError as InvalidCycleError
 from parade.errors import InvalidEpochError as InvalidEpochError
@@ -16,8 +18,6 @@ from parade.errors import InvalidOrbitalModelError as InvalidOrbitalModelError
 from parade.errors import InvalidPhaseError as InvalidPhaseError
 
 ORBITAL_MODEL_02 = "02"
-MIN_EPOCH = 1
-MAX_EPOCH = 9999
 MIN_CYCLE = 1
 MAX_CYCLE = 12
 AVAILABLE_PHASES_PER_CYCLE = 27

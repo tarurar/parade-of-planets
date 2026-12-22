@@ -266,24 +266,29 @@ class TestBijectionAndRoundTrip:
         assert interpret_phase(phase, epoch, cycle, CAFE_UNDER_STARS) == "c"
 
 
+def _prng_offenders_in_node(path: Path, node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Import):
+        return [
+            f"{path}:{node.lineno}: import {alias.name}"
+            for alias in node.names
+            if alias.name.split(".")[0] in PRNG_MODULES
+        ]
+    if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in PRNG_MODULES:
+        return [f"{path}:{node.lineno}: from {node.module} import ..."]
+    if isinstance(node, ast.Attribute) and node.attr in PRNG_ATTRIBUTES:
+        return [f"{path}:{node.lineno}: .{node.attr}"]
+    return []
+
+
 class TestNoRandomModuleUsage:
     def test_parade_package_imports_no_prng(self) -> None:
         package_dir = Path(parade.__file__).parent
-        offenders: list[str] = []
-
-        for path in sorted(package_dir.rglob("*.py")):
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if alias.name.split(".")[0] in PRNG_MODULES:
-                            offenders.append(f"{path}:{node.lineno}: import {alias.name}")
-                elif isinstance(node, ast.ImportFrom):
-                    module = (node.module or "").split(".")[0]
-                    if module in PRNG_MODULES:
-                        offenders.append(f"{path}:{node.lineno}: from {node.module} import ...")
-                elif isinstance(node, ast.Attribute) and node.attr in PRNG_ATTRIBUTES:
-                    offenders.append(f"{path}:{node.lineno}: .{node.attr}")
+        offenders = [
+            offender
+            for path in sorted(package_dir.rglob("*.py"))
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)))
+            for offender in _prng_offenders_in_node(path, node)
+        ]
 
         assert offenders == []
 

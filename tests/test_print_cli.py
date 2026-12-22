@@ -320,3 +320,49 @@ class TestPrintEntryPoints:
         assert result.stderr == f"{_RENDER_FAILED_ERROR}\n"
         assert _SENTINEL not in result.stdout + result.stderr
         assert "Traceback" not in result.stderr
+
+    @pytest.mark.parametrize("command", _ENTRY_POINTS)
+    @pytest.mark.parametrize(
+        ("argv", "expected_code", "expected_err"),
+        [
+            pytest.param(["--help"], 0, "", id="help"),
+            pytest.param(["--start", "0", "--years", "1"], 1, f"{_RANGE_ERROR}\n", id="invalid-range"),
+            pytest.param(
+                ["--start", "2026", "--years", "2", "--constant", _SENTINEL],
+                2,
+                f"{_INVALID_ARGS_ERROR}\n",
+                id="invalid-args-with-sentinel",
+            ),
+        ],
+    )
+    def test_broken_argon2_binding_does_not_break_print_cli_or_leak_tracebacks(
+        self, tmp_path, command, argv, expected_code, expected_err
+    ):
+        broken_lib = tmp_path / "broken_lib"
+        broken_lib.mkdir()
+        (broken_lib / "_argon2_cffi_bindings.py").write_text(
+            'raise OSError("simulated broken argon2 native binding")\n', encoding="utf-8"
+        )
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+        existing_pythonpath = os.environ.get("PYTHONPATH")
+        env = {
+            **os.environ,
+            "PYTHONPATH": f"{broken_lib}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(broken_lib),
+        }
+
+        result = subprocess.run(
+            [*command(), *argv],
+            cwd=workdir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == expected_code
+        assert result.stderr == expected_err
+        assert _SENTINEL not in result.stdout + result.stderr
+        assert "Traceback" not in result.stdout + result.stderr
+        assert list(workdir.iterdir()) == []

@@ -217,7 +217,6 @@ class TestCopyCheckCountAndMalformedEntries:
                 "24,9,9",
                 id="more-than-twelve",
             ),
-            pytest.param("c", "24,9", "Expected 1 phase, entered 2. Extra February.\n", "24", id="single-cycle-extra"),
         ],
     )
     def test_wrong_cycle_count_reports_discrepancy_and_retries(
@@ -236,8 +235,25 @@ class TestCopyCheckCountAndMalformedEntries:
         assert (
             f"{COPY_CHECK_PROMPT}{entered}\n{expected_message}{COPY_CHECK_PROMPT}{fix}\n{COPY_CHECK_PASSED}" in screen
         )
-        if len(constellation) > 1:
-            assert constellation not in screen + output
+        assert constellation not in screen + output
+        assert CAFE_UNDER_STARS not in screen + output
+        assert output == ""
+        assert list(backend.keys) == []
+        assert epoch_key_spy == [(CAFE_UNDER_STARS.encode(), 2026)]
+
+    def test_single_cycle_extra_phase_uses_singular_phrase_and_retries(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        epoch_key_spy: list[tuple[bytes, int]],
+    ) -> None:
+        keys = keystrokes("02", "2026", CAFE_UNDER_STARS, CAFE_UNDER_STARS, "c", "24,9", "24", "")
+
+        screen, output, backend = _run_chart(capsys, keys)
+
+        assert (
+            f"{COPY_CHECK_PROMPT}24,9\nExpected 1 phase, entered 2. Extra February.\n"
+            f"{COPY_CHECK_PROMPT}24\n{COPY_CHECK_PASSED}"
+        ) in screen
         assert CAFE_UNDER_STARS not in screen + output
         assert output == ""
         assert list(backend.keys) == []

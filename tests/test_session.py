@@ -256,13 +256,18 @@ class TestSharedPrompts:
 
         assert f"Cycle: {entry}\n{CYCLE_CORRECTION}Cycle: 12\nGravitational constant: " in session.screen
 
-    @pytest.mark.parametrize("command", COMMANDS)
-    def test_unsupported_character_stops_before_the_next_prompt(self, capsys, monkeypatch, command):
+    @pytest.mark.parametrize(
+        ("command", "entries"),
+        [
+            pytest.param("observe", ["02", "2026", "1", f"{CAFE_UNDER_STARS}\u0378"], id="observe"),
+            pytest.param("interpret", ["02", "2026", "1", f"{CAFE_UNDER_STARS}\u0378"], id="interpret"),
+            pytest.param("chart", ["02", "2026", f"{CAFE_UNDER_STARS}\u0378"], id="chart"),
+            pytest.param("read", ["02", "2026", f"{CAFE_UNDER_STARS}\u0378"], id="read"),
+        ],
+    )
+    def test_unsupported_character_stops_before_the_next_prompt(self, capsys, monkeypatch, command, entries):
         calculations = []
         monkeypatch.setattr(observatory, "derive_epoch_key", lambda *args, **kwargs: calculations.append(args))
-        entries = ["02", "2026", "1", f"{CAFE_UNDER_STARS}\u0378"]
-        if command in ("chart", "read"):
-            entries.remove("1")
 
         session = _session(capsys, command, keystrokes(*entries))
 

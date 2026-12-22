@@ -186,24 +186,20 @@ def evaluate_release_summary(summary: ReleaseSummary) -> list[str]:
 
 
 def _count_reasons(prefix: str, summary: ReleaseSummary) -> list[str]:
-    reasons: list[str] = []
-    if summary.exit_code != 0:
-        reasons.append(f"{prefix}: pytest exited with exit code {summary.exit_code}.")
-    if summary.selected <= 0:
-        reasons.append(f"{prefix}: no release tests were selected.")
-    if summary.passed <= 0:
-        reasons.append(f"{prefix}: no release tests passed.")
-    if summary.deselected_release != 0:
-        reasons.append(f"{prefix}: {summary.deselected_release} release test(s) were deselected.")
-    if summary.skipped != 0:
-        reasons.append(f"{prefix}: {summary.skipped} release test(s) were skipped or xfailed.")
-    if summary.failed != 0:
-        reasons.append(f"{prefix}: {summary.failed} release test(s) failed.")
-    if summary.errors != 0:
-        reasons.append(f"{prefix}: {summary.errors} release setup/teardown error(s) occurred.")
-    if summary.selected > 0 and summary.passed != summary.selected:
-        reasons.append(f"{prefix}: pass count mismatch (passed {summary.passed}, expected {summary.selected}).")
-    return reasons
+    checks = (
+        (summary.exit_code != 0, f"{prefix}: pytest exited with exit code {summary.exit_code}."),
+        (summary.selected <= 0, f"{prefix}: no release tests were selected."),
+        (summary.passed <= 0, f"{prefix}: no release tests passed."),
+        (summary.deselected_release != 0, f"{prefix}: {summary.deselected_release} release test(s) were deselected."),
+        (summary.skipped != 0, f"{prefix}: {summary.skipped} release test(s) were skipped or xfailed."),
+        (summary.failed != 0, f"{prefix}: {summary.failed} release test(s) failed."),
+        (summary.errors != 0, f"{prefix}: {summary.errors} release setup/teardown error(s) occurred."),
+        (
+            summary.selected > 0 and summary.passed != summary.selected,
+            f"{prefix}: pass count mismatch (passed {summary.passed}, expected {summary.selected}).",
+        ),
+    )
+    return [message for failed, message in checks if failed]
 
 
 def _required_test_reasons(prefix: str, summary: ReleaseSummary) -> list[str]:

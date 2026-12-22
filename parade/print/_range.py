@@ -1,8 +1,8 @@
-"""Epoch range validation shared by the print CLI and PDF renderer (no reportlab dependency)."""
+"""Epoch range validation shared by the print CLI and PDF renderer (no reportlab or argon2 dependency)."""
 
 from __future__ import annotations
 
-from parade.model02 import MAX_EPOCH, MIN_EPOCH
+from parade.errors import MAX_EPOCH, MIN_EPOCH
 
 
 def validate_epoch_range(start_year: int, num_years: int) -> None:

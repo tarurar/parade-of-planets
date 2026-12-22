@@ -9,6 +9,9 @@ from __future__ import annotations
 
 from typing import Literal
 
+MIN_EPOCH = 1
+MAX_EPOCH = 9999
+
 MONTHS = (
     "January",
     "February",

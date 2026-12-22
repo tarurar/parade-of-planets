@@ -265,3 +265,25 @@ class TestReadConstellationChart:
             read_constellation_chart([24], 10000, CAFE_UNDER_STARS)
 
         assert epoch_calculations == []
+
+
+class TestPackageExports:
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("observe_phase", observe_phase),
+            ("interpret_phase", interpret_phase),
+            ("chart_constellation", chart_constellation),
+            ("read_constellation_chart", read_constellation_chart),
+        ],
+    )
+    def test_top_level_package_lazily_exports_observatory_functions(self, name, expected):
+        import parade
+
+        assert getattr(parade, name) is expected
+
+    def test_top_level_package_raises_attribute_error_for_unknown_name(self):
+        import parade
+
+        with pytest.raises(AttributeError):
+            _ = parade.nonexistent_export  # type: ignore[attr-defined]
