@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import select
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import pytest
@@ -17,7 +18,7 @@ from parade import terminal as terminal_module
 from parade.errors import HiddenInputRequiredError, InvalidTerminalInputError, ProtectionLostError
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal
 from tests.faulty_termios import FaultyTermios
-from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalDevice, VirtualTerminal, pty, termios
+from tests.pty_harness import ENTER, LEAVE, QUERY, TerminalDevice, VirtualTerminal, fcntl, pty, termios
 
 QUICK_REPLY = 0.2
 PROMPT = "fictional prompt$ "
@@ -392,6 +393,57 @@ class TestShellInputAfterARefusal:
         assert unrestored != before
         assert after == before
         assert unread == b"ls\n"
+
+    @pytest.mark.parametrize("fault", FAULTS)
+    def test_shell_input_survives_unconfirmed_hiding(self, fault):
+        with TerminalDevice(VirtualTerminal()) as device:
+            device.type("ls\r")
+            waiting = select.select([device.fd], [], [], 2.0)[0]
+            with FaultyTermios(fault):
+                confirmed = _backend(device).enable_hidden_input()
+            unread = device.read_input(0.2)
+
+        assert waiting
+        assert not confirmed
+        assert unread == b"ls\n"
+
+    def test_shell_input_survives_a_refused_flush(self, monkeypatch):
+        with TerminalDevice(VirtualTerminal()) as device:
+            before = termios.tcgetattr(device.fd)
+            device.type("ls\r")
+            waiting = select.select([device.fd], [], [], 2.0)[0]
+            with monkeypatch.context() as patch:
+                patch.setattr(termios, "tcflush", _refuse)
+                confirmed = _backend(device).enable_hidden_input()
+            after = termios.tcgetattr(device.fd)
+            unread = device.read_input(0.2)
+
+        assert waiting
+        assert not confirmed
+        assert after == before
+        assert unread == b"ls\n"
+
+    def test_echo_returning_right_after_hiding_never_refuses_once_input_is_flushed(self, monkeypatch):
+        real_tcflush = termios.tcflush
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        def echo_returns_after_flush(fd: int, queue: int) -> None:
+            real_tcflush(fd, queue)
+            _turn_on(fd, termios.ECHO)
+
+        with TerminalDevice(terminal) as device:
+            monkeypatch.setattr(termios, "tcflush", echo_returns_after_flush)
+            _end_input_once_shown(device, "Gravitational constant: ")
+            with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(_backend(device)) as protected:
+                protected.read_hidden_line("Gravitational constant: ")
+
+        assert str(raised.value) == HIDDEN_INPUT_LOST
+        assert terminal.alternate_screen == ""
+        assert terminal.normal_screen == PROMPT
+
+
+def _refuse(*args: object) -> None:
+    raise termios.error(5, "Input/output error")
 
 
 class TestKeyByKeyInput:
@@ -837,10 +889,13 @@ def _turn_on_iflag(fd: int, flag: int) -> None:
 
 
 def _keys_through(backend: PosixTerminalBackend, last: str, *, timeout: float) -> list[str | None]:
-    """The keys up to ``last``, or up to None if a key takes longer than ``timeout`` to arrive."""
+    """The keys up to ``last``, the end of input or None, giving up once ``timeout`` has passed overall."""
+    deadline = time.monotonic() + timeout
     keys: list[str | None] = []
-    while not keys or keys[-1] not in (last, None):
-        keys.append(backend.read_key(timeout))
+    while time.monotonic() < deadline:
+        keys.append(backend.read_key(terminal_module._remaining(deadline)))
+        if keys[-1] in (last, None, "EOF"):
+            break
     return keys
 
 
@@ -849,6 +904,62 @@ def _keys_until_end(backend: PosixTerminalBackend) -> list[str]:
     while (key := backend.read_key()) != "EOF":
         keys.append(key)
     return keys
+
+
+class _RestlessTypist(PosixTerminalBackend):
+    """A terminal whose observer types without a pause for a second, then ends the input."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._stops_at = time.monotonic() + 1.0
+
+    def read_key(self, timeout: float | None = None) -> str | None:
+        return "1" if time.monotonic() < self._stops_at else "EOF"
+
+
+class TestTerminalHarness:
+    def test_leaving_the_device_cancels_typing_that_still_waits_for_its_prompt(self):
+        fired: list[str] = []
+        started = time.monotonic()
+
+        with TerminalDevice(VirtualTerminal()) as device:
+            helper = device.type_when_shown("never shown", "x", timeout=30.0, first=lambda: fired.append("first"))
+
+        elapsed = time.monotonic() - started
+        assert not helper.is_alive()
+        assert fired == []
+        assert elapsed < 5.0
+
+    def test_leaving_the_device_waits_for_typing_under_way_before_closing_it(self):
+        begun = threading.Event()
+        still_open: list[bool] = []
+
+        def linger() -> None:
+            begun.set()
+            time.sleep(0.6)  # longer than the device takes to stop answering
+            still_open.append(os.isatty(device.fd))
+
+        with TerminalDevice(VirtualTerminal()) as device:
+            helper = device.type_when_shown("", "x", first=linger)
+            assert begun.wait(5.0)
+
+        assert not helper.is_alive()
+        assert still_open == [True]
+
+    def test_collecting_keys_stops_at_the_end_of_input(self):
+        input_read, input_write = os.pipe()
+        os.write(input_write, b"a")
+        os.close(input_write)
+
+        keys = _keys_through(PosixTerminalBackend(input_read, input_read), "x", timeout=1.0)
+
+        os.close(input_read)
+        assert keys == ["a", "EOF"]
+
+    def test_collecting_keys_gives_up_at_its_timeout_while_keys_keep_arriving(self):
+        keys = _keys_through(_RestlessTypist(), "x", timeout=0.05)
+
+        assert set(keys) == {"1"}
 
 
 class TestAlternateScreenDuringTheObservation:
@@ -1097,6 +1208,21 @@ class TestInputArrivingAfterAnEmptyRead:
         assert reads == [b""] * len(arrivals)
         assert key == arrivals[-1]
 
+    def test_continuous_flushes_never_delay_the_read_past_its_timeout(self, monkeypatch):
+        arrivals = ["j"] * 2000
+
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            reads = _flush_before_reads(monkeypatch, device, arrivals)
+            device.type("x")
+            started = time.monotonic()
+            key = backend.read_key(timeout=0.05)
+            elapsed = time.monotonic() - started
+
+        assert key is None
+        assert 1 < len(reads) < len(arrivals)
+        assert elapsed < 0.3
+
     @pytest.mark.parametrize(
         "arrivals", [[ACTIVE_REPORT], ["j", ACTIVE_REPORT]], ids=["after-one-flush", "after-two-flushes"]
     )
@@ -1110,6 +1236,91 @@ class TestInputArrivingAfterAnEmptyRead:
 
         assert reads == [b""] * len(arrivals)
         assert confirmed
+
+
+@contextlib.contextmanager
+def _line_buffering_on_before_read(
+    device: TerminalDevice, *, armed: Callable[[], bool] = lambda: True
+) -> Iterator[list[int]]:
+    """Once input is reported ready while ``armed``, turn echo and line buffering on with a partial line waiting.
+
+    Yields a list that gains the input descriptor when that happens. A read that wrongly waits for the end of the
+    line gets one a second later, so the test fails instead of waiting forever.
+    """
+    real_select = select.select
+    changed: list[int] = []
+    wake_up = threading.Timer(1.0, device.type, args=("\r",))
+
+    def select_then_change(rlist: list[int], wlist: list[int], xlist: list[int], timeout: float | None = None) -> Any:
+        ready = real_select(rlist, wlist, xlist, timeout)
+        if changed or device.fd not in ready[0] or not armed():
+            return ready
+        changed.append(device.fd)
+        _turn_on(device.fd, termios.ICANON | termios.ECHO)
+        termios.tcflush(device.fd, termios.TCIFLUSH)
+        device.type("cat")
+        wake_up.start()
+        return ready
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(select, "select", select_then_change)
+        try:
+            yield changed
+        finally:
+            wake_up.cancel()
+            if changed:
+                wake_up.join()
+
+
+class TestLineBufferingTurnedOnBeforeARead:
+    def test_read_key_returns_at_its_timeout(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            with _line_buffering_on_before_read(device) as changed:
+                device.type("x")
+                started = time.monotonic()
+                key = backend.read_key(timeout=0.05)
+                elapsed = time.monotonic() - started
+
+        assert changed
+        assert key is None
+        assert elapsed < 0.5
+
+    def test_session_stops_without_waiting_for_the_end_of_the_line(self):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with (
+            TerminalDevice(terminal) as device,
+            ProtectedTerminal(_backend(device)) as protected,
+            _line_buffering_on_before_read(
+                device, armed=lambda: terminal.alternate_screen.endswith("constant: ")
+            ) as changed,
+        ):
+            device.type_when_shown("Gravitational constant: ", "x")
+            started = time.monotonic()
+            with pytest.raises(ProtectionLostError) as raised:
+                protected.read_hidden_line("Gravitational constant: ")
+            elapsed = time.monotonic() - started
+
+        assert changed
+        assert str(raised.value) == HIDDEN_INPUT_LOST
+        assert elapsed < 0.5
+        assert terminal.normal_screen == PROMPT
+
+    @pytest.mark.parametrize("nonblocking", [0, os.O_NONBLOCK], ids=["blocking", "nonblocking"])
+    @pytest.mark.parametrize(("would_wait", "read"), [(False, "x"), (True, None)], ids=["key", "partial-line"])
+    def test_reading_leaves_the_terminal_blocking_or_not_as_it_was(self, nonblocking, would_wait, read):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            before = fcntl.fcntl(device.fd, fcntl.F_GETFL) | nonblocking
+            fcntl.fcntl(device.fd, fcntl.F_SETFL, before)
+            with _line_buffering_on_before_read(device, armed=lambda: would_wait):
+                device.type("x")
+                key = backend.read_key(timeout=0.05)
+            after = fcntl.fcntl(device.fd, fcntl.F_GETFL)
+
+        assert key == read
+        assert after == before
 
 
 class _Flood:
@@ -1213,20 +1424,25 @@ class TestOversizedEscapeSequence:
         pattern = _CountingPattern(terminal_module._ALTERNATE_SCREEN_REPORT)
         monkeypatch.setattr(terminal_module, "_ALTERNATE_SCREEN_REPORT", pattern)
         controller, device = pty.openpty()
-        responder = threading.Thread(target=_answer_queries, args=(controller, [ACTIVE_REPORT, typed + ACTIVE_REPORT]))
-        responder.start()
-        backend = PosixTerminalBackend(device, device, reply_timeout=30.0)
-        assert backend.enter_alternate_screen()
-        assert backend.enable_hidden_input()
+        responder = threading.Thread(
+            target=_answer_queries, args=(controller, [ACTIVE_REPORT, typed + ACTIVE_REPORT]), daemon=True
+        )
+        try:
+            responder.start()
+            backend = PosixTerminalBackend(device, device, reply_timeout=30.0)
+            assert backend.enter_alternate_screen()
+            assert backend.enable_hidden_input()
 
-        started = time.monotonic()
-        confirmed = backend.confirm_alternate_screen()
-        keys = _keys_through(backend, "x", timeout=10.0)
-        elapsed = time.monotonic() - started
+            started = time.monotonic()
+            confirmed = backend.confirm_alternate_screen()
+            keys = _keys_through(backend, "x", timeout=10.0)
+            elapsed = time.monotonic() - started
+        finally:
+            termios.tcflush(device, termios.TCIFLUSH)
+            os.close(device)  # ends a responder still waiting to read or write
+            responder.join(timeout=2.0)
+            os.close(controller)
 
-        responder.join()
-        os.close(device)
-        os.close(controller)
         assert confirmed
         assert keys == expected
         assert pattern.searched < 10 * len(typed)
@@ -1565,11 +1781,10 @@ class TestProtectedEntryDuringTheObservation:
                 raise termios.error(5, "Input/output error")
             real_tcsetattr(fd, when, attrs)
 
-        monkeypatch.setattr(termios, "tcflush", spy_tcflush)
-        monkeypatch.setattr(termios, "tcsetattr", fail_on_restore)
-
         with TerminalDevice(VirtualTerminal("supported")) as device:
             backend = _hidden_backend(device)
+            monkeypatch.setattr(termios, "tcflush", spy_tcflush)
+            monkeypatch.setattr(termios, "tcsetattr", fail_on_restore)
             device.type(f"{ENTRY}\r")
             with pytest.raises(termios.error):
                 backend.restore_input()

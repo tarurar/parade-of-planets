@@ -40,8 +40,10 @@ from parade.errors import (
 )
 
 if sys.platform != "win32":
+    import fcntl
     import termios
-else:  # pragma: no cover - Windows has no termios; its console backend never needs it
+else:  # pragma: no cover - Windows has neither module; its console backend never needs them
+    fcntl: Any = None
     termios: Any = None
 
 _CLEANUP_ERRORS: tuple[type[BaseException], ...] = (OSError,) if termios is None else (OSError, termios.error)
@@ -469,10 +471,26 @@ class _ResultsState:
     def handle_key(self, key: str, viewport: _ResultsViewport) -> Self:
         if self.mode != "paged":
             return self
-        next_offset = _scroll_offset(key, self.offset, self.page_rows, self.max_offset, self.heights, viewport)
+        next_offset = self._next_offset(key, viewport)
         if next_offset == self.offset:
             return self
         return self._at_offset(self.heights, next_offset, self.max_offset, viewport)
+
+    def _next_offset(self, key: str, viewport: _ResultsViewport) -> int:
+        """The clamped row offset after a scrolling key."""
+        if key in (DOWN, "j"):
+            return min(self.max_offset, self.offset + 1)
+        if key in (UP, "k"):
+            return max(0, self.offset - 1)
+        if key in (PAGE_DOWN, " "):
+            return min(self.max_offset, self.offset + max(1, self.page_rows))
+        if key == PAGE_UP:
+            return _earliest_page_start(self.heights, self.offset, viewport)
+        if key == HOME:
+            return 0
+        if key == END:
+            return self.max_offset
+        return self.offset
 
 
 def _needs_resize(heights: Sequence[int], offset: int, viewport: _ResultsViewport) -> bool:
@@ -570,30 +588,6 @@ def _earliest_page_start(heights: Sequence[int], end: int, viewport: _ResultsVie
     return start
 
 
-def _scroll_offset(
-    key: str,
-    offset: int,
-    page_rows: int,
-    max_offset: int,
-    heights: Sequence[int],
-    viewport: _ResultsViewport,
-) -> int:
-    """Return the clamped row offset after handling a scrolling key."""
-    if key in (DOWN, "j"):
-        return min(max_offset, offset + 1)
-    if key in (UP, "k"):
-        return max(0, offset - 1)
-    if key in (PAGE_DOWN, " "):
-        return min(max_offset, offset + max(1, page_rows))
-    if key == PAGE_UP:
-        return _earliest_page_start(heights, offset, viewport)
-    if key == HOME:
-        return 0
-    if key == END:
-        return max_offset
-    return offset
-
-
 def _edit(characters: list[str], key: str) -> str:
     """Apply a key to the entry and return what a visible entry shows for it."""
     if key == BACKSPACE and characters:
@@ -642,7 +636,7 @@ class PosixTerminalBackend:
         self._switched = False
         self._startup_input: list[Any] | None = None
         self._original_input: list[Any] | None = None
-        self._input_hidden = False
+        self._flush_pending = False
         self._unread: bytes | None = None
         self._typed_ahead: deque[int] = deque()
         self._utf8_pending = b""
@@ -679,11 +673,11 @@ class PosixTerminalBackend:
             self._original_input = termios.tcgetattr(self._input_fd)
         except termios.error:
             return False
-        self._input_hidden = self._hide_input(self._original_input)
-        if not self._input_hidden:
+        self._flush_pending = self._hide_input(self._original_input)
+        if not self._flush_pending:
             with contextlib.suppress(termios.error):
                 self._restore_settings(self._original_input)
-        return self._input_hidden
+        return self._flush_pending
 
     def confirm_hidden_input(self) -> bool:
         try:
@@ -694,12 +688,10 @@ class PosixTerminalBackend:
     def restore_input(self) -> None:
         self._discard_buffered_input()
         first_error: BaseException | None = None
-        if self._original_input is not None:
-            restore = self._flush_and_restore if self._input_hidden else self._restore_settings
-            try:
-                restore(self._original_input)
-            except termios.error as error:
-                first_error = error
+        try:
+            self._finish_hidden_input()
+        except termios.error as error:
+            first_error = error
         if self._startup_input is not None:
             try:
                 termios.tcsetattr(self._input_fd, termios.TCSANOW, self._startup_input)
@@ -718,19 +710,36 @@ class PosixTerminalBackend:
         self._escape_started = None
         self._escape_overflow = False
 
+    def _finish_hidden_input(self) -> None:
+        """Discard unread typing and restore the settings, whichever of the two is still to be done."""
+        if self._original_input is None:
+            if self._flush_pending:
+                self._flush_input()
+        elif self._flush_pending:
+            self._flush_and_restore(self._original_input)
+        else:
+            self._restore_settings(self._original_input)
+
     def _flush_and_restore(self, original: list[Any]) -> None:
         """Discard unread typing and restore the settings in one step, so nothing typed in between slips through.
 
-        If the terminal refuses, still try each step alone before reporting the refusal.
+        If the terminal refuses, still try each step alone before reporting the refusal. A step that fails on its
+        own stays pending for another attempt.
         """
         try:
             self._restore_settings(original, termios.TCSAFLUSH)
+            self._flush_pending = False
         except termios.error:
             with contextlib.suppress(termios.error):
-                termios.tcflush(self._input_fd, termios.TCIFLUSH)
+                self._flush_input()
             with contextlib.suppress(termios.error):
                 self._restore_settings(original)
             raise
+
+    def _flush_input(self) -> None:
+        """Discard unread typing, which stays pending for another attempt until the terminal accepts it."""
+        termios.tcflush(self._input_fd, termios.TCIFLUSH)
+        self._flush_pending = False
 
     def read_key(self, timeout: float | None = None) -> str | None:
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -862,27 +871,49 @@ class PosixTerminalBackend:
                 return None
             if (chunk := self._read_ready_chunk(1)) is not None:
                 return chunk
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
 
     def _read_ready_chunk(self, size: int) -> bytes | None:
-        """Up to ``size`` bytes of input reported ready, ``b""`` at its end, or None if a flush took it.
+        """Up to ``size`` bytes of input reported ready, ``b""`` at its end, or None if it is no longer ready.
 
+        A flush may have taken it, or line buffering turned back on may hold it until the line ends.
         An empty read from a terminal means either a flush or a hangup, and only a hangup shows when polling.
         Input may arrive just after the empty read, so read once more before reporting either.
         """
-        if chunk := os.read(self._input_fd, size):
+        chunk = self._read_nonblocking(size)
+        if chunk is None or chunk:
             return chunk
         if not os.isatty(self._input_fd):
             return b""
         state = _input_state(self._input_fd)
         if state == "idle":
             return None
-        return os.read(self._input_fd, size) or (b"" if state == "hung up" else None)
+        return self._read_nonblocking(size) or (b"" if state == "hung up" else None)
+
+    def _read_nonblocking(self, size: int) -> bytes | None:
+        """Up to ``size`` bytes of input, or None if the read would wait, whatever the terminal's settings are now.
+
+        The flag belongs to the open terminal, which other programs share, so it is set only for this read.
+        """
+        if sys.platform == "win32":  # pragma: no cover - Windows has no such flag
+            raise OSError("This system cannot read a terminal without waiting.")
+        flags = fcntl.fcntl(self._input_fd, fcntl.F_GETFL)
+        blocking = not flags & os.O_NONBLOCK
+        try:
+            if blocking:
+                fcntl.fcntl(self._input_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            return os.read(self._input_fd, size)
+        except BlockingIOError:
+            return None
+        finally:
+            if blocking:
+                fcntl.fcntl(self._input_fd, fcntl.F_SETFL, flags)
 
     def _restore_settings(self, original: list[Any], when: int | None = None) -> None:
         """Restore the settings, keeping them for another attempt until the terminal accepts them."""
         termios.tcsetattr(self._input_fd, termios.TCSANOW if when is None else when, original)
         self._original_input = None
-        self._input_hidden = False
 
     def _keep(self, byte: bytes | None) -> None:
         """Hold back a byte that belongs to the next key."""
@@ -894,9 +925,10 @@ class PosixTerminalBackend:
             termios.tcsetattr(self._input_fd, termios.TCSANOW, hidden)
             if not _echo_off(termios.tcgetattr(self._input_fd)):
                 return False
-            # Flush only once echo is off: a flush made along with the change can precede echoed typing.
-            termios.tcsetattr(self._input_fd, termios.TCSAFLUSH, hidden)
-            return _echo_off(termios.tcgetattr(self._input_fd))
+            # Flush only once echo is confirmed off, so typing echoed before that is discarded but refused
+            # hiding never discards shell input. Nothing after the flush may refuse.
+            termios.tcflush(self._input_fd, termios.TCIFLUSH)
+            return True
         except termios.error:
             return False
 
@@ -1136,7 +1168,7 @@ class WindowsTerminalBackend:
         self._alternate: Handle = None
         self._input: Handle = None
         self._original_input_mode: int | None = None
-        self._input_hidden = False
+        self._flush_pending = False
         self._pending: deque[str] = deque()
         self._pending_high_surrogate: str | None = None
 
@@ -1159,8 +1191,9 @@ class WindowsTerminalBackend:
         activated = self._original is None or bool(self._kernel32.SetConsoleActiveScreenBuffer(self._original))
         if activated:
             self._original = None  # Until then another attempt can still show the previous screen.
-        alternate, self._alternate = self._alternate, None
-        closed = alternate is None or bool(self._kernel32.CloseHandle(alternate))
+        closed = self._alternate is None or bool(self._kernel32.CloseHandle(self._alternate))
+        if closed:
+            self._alternate = None  # Until then another attempt can still close the buffer.
         if not (activated and closed):
             raise OSError("The console could not restore the previous screen.")
 
@@ -1170,10 +1203,10 @@ class WindowsTerminalBackend:
         if self._original_input_mode is None:
             return False
         hidden_mode = self._original_input_mode & ~(_ENABLE_ECHO_INPUT | _ENABLE_LINE_INPUT)
-        self._input_hidden = bool(self._kernel32.SetConsoleMode(self._input, hidden_mode)) and self._echo_off()
-        if not self._input_hidden:
+        self._flush_pending = bool(self._kernel32.SetConsoleMode(self._input, hidden_mode)) and self._echo_off()
+        if not self._flush_pending:
             self._restore_mode(self._original_input_mode)
-        return self._input_hidden
+        return self._flush_pending
 
     def confirm_hidden_input(self) -> bool:
         return self._echo_off()
@@ -1181,20 +1214,18 @@ class WindowsTerminalBackend:
     def restore_input(self) -> None:
         self._pending.clear()
         self._pending_high_surrogate = None
-        if self._original_input_mode is None:
-            return
-        flushed = not self._input_hidden or bool(self._kernel32.FlushConsoleInputBuffer(self._input))
-        restored = self._restore_mode(self._original_input_mode)
-        if not (flushed and restored):
+        # Whichever step the console refuses stays pending for another attempt.
+        if self._flush_pending and self._kernel32.FlushConsoleInputBuffer(self._input):
+            self._flush_pending = False
+        if self._original_input_mode is not None:
+            self._restore_mode(self._original_input_mode)
+        if self._flush_pending or self._original_input_mode is not None:
             raise OSError("The console could not restore input settings.")
 
-    def _restore_mode(self, mode: int) -> bool:
+    def _restore_mode(self, mode: int) -> None:
         """Restore the mode, keeping it for another attempt until the console accepts it."""
-        if not self._kernel32.SetConsoleMode(self._input, mode):
-            return False
-        self._original_input_mode = None
-        self._input_hidden = False
-        return True
+        if self._kernel32.SetConsoleMode(self._input, mode):
+            self._original_input_mode = None
 
     def read_key(self, timeout: float | None = None) -> str | None:
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -1345,10 +1376,14 @@ class WindowsTerminalBackend:
         )
         if shown in (None, _INVALID_HANDLE_VALUE):
             return None
+        closed = False
         try:
-            return self._cursor(shown)
+            cursor = self._cursor(shown)
+            closed = bool(self._kernel32.CloseHandle(shown))
+            return cursor if closed else None
         finally:
-            self._kernel32.CloseHandle(shown)
+            if not closed:
+                self._kernel32.CloseHandle(shown)
 
     def _cursor(self, handle: Handle) -> tuple[int, int] | None:
         info = self._screen_buffer_info(handle)

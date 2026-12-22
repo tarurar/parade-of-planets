@@ -408,6 +408,87 @@ class TestFailedRestoration:
         assert unread == b""
         assert_protected_requests(terminal.alternate_screen_requests)
 
+    @pytest.mark.parametrize(
+        ("ending", "echo_returns_at", "status", "diagnostic"),
+        [
+            pytest.param("\r", None, 1, UNEXPECTED_FAILURE, id="completed"),
+            pytest.param("\x04", None, 130, OBSERVATION_CANCELLED, id="cancelled"),
+            pytest.param("\r", len("02\r2026\r3\r"), 1, HIDDEN_INPUT_LOST, id="hidden-input-lost"),
+        ],
+    )
+    def test_typing_a_windows_console_first_refuses_to_flush_is_flushed(
+        self, capsys, ending, echo_returns_at, status, diagnostic
+    ):
+        class _RefusesFirstFlush(FakeKernel32):
+            def FlushConsoleInputBuffer(self, handle: int) -> int:
+                self.flushes_input = self.flush_attempts > 0
+                return super().FlushConsoleInputBuffer(handle)
+
+        console = _RefusesFirstFlush(typed=f"{INTERPRET_TYPED}{ending}{TYPEAHEAD}\r")
+        if echo_returns_at is not None:
+            console.while_waiting[echo_returns_at] = console.turn_echo_on
+
+        ended = main(["interpret"], terminal=lambda: WindowsTerminalBackend(console))
+
+        assert ended == status
+        assert capsys.readouterr().err == diagnostic
+        assert console.flush_attempts == 2
+        assert console.set_mode_calls.count(DEFAULT_INPUT_MODE) == 1
+        assert console.unread == ""
+        assert console.input_mode == DEFAULT_INPUT_MODE
+
+    @posix_only
+    @pytest.mark.parametrize(
+        ("ending", "echo_returns", "status", "diagnostic"),
+        [
+            pytest.param("\r", False, 1, UNEXPECTED_FAILURE, id="completed"),
+            pytest.param("\x04", False, 130, OBSERVATION_CANCELLED, id="cancelled"),
+            pytest.param("\r", True, 1, HIDDEN_INPUT_LOST, id="hidden-input-lost"),
+        ],
+    )
+    def test_typing_a_posix_terminal_first_refuses_to_flush_is_flushed(
+        self, capsys, monkeypatch, ending, echo_returns, status, diagnostic
+    ):
+        real_tcsetattr = termios.tcsetattr
+        real_tcflush = termios.tcflush
+        refused: list[str] = []
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+
+            def type_ahead_and_refuse_flushing_restoration(fd: int, when: int, settings: list[Any]) -> None:
+                if when == termios.TCSAFLUSH and settings[3] & termios.ECHO:
+                    device.type(f"{TYPEAHEAD}\r")
+                    assert select.select([device.fd], [], [], 2.0)[0]
+                    refused.append("restoration")
+                    _input_error()
+                real_tcsetattr(fd, when, settings)
+
+            def refuse_first_flush_after_it(fd: int, queue: int) -> None:
+                if refused == ["restoration"]:
+                    refused.append("flush")
+                    _input_error()
+                real_tcflush(fd, queue)
+
+            monkeypatch.setattr(termios, "tcsetattr", type_ahead_and_refuse_flushing_restoration)
+            monkeypatch.setattr(termios, "tcflush", refuse_first_flush_after_it)
+            device.type_when_shown("Orbital model: ", "02\r2026\r3\r")
+            device.type_when_shown(
+                "Gravitational constant: ",
+                f"{CONSTANT}\r9\r{ending}",
+                first=(lambda: _turn_on(device.fd, termios.ECHO)) if echo_returns else None,
+            )
+            ended = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            after = termios.tcgetattr(device.fd)
+            unread = device.read_input(0.2)
+
+        assert ended == status
+        assert capsys.readouterr().err == diagnostic
+        assert refused == ["restoration", "flush"]
+        assert unread == b""
+        assert after[3] & termios.ECHO
+        assert after[3] & termios.ICANON
+
     @posix_only
     def test_posix_screen_that_cannot_be_left_at_first_is_left(self, capsys, monkeypatch):
         real_write = os.write
@@ -436,24 +517,17 @@ class TestFailedRestoration:
         [
             pytest.param(
                 "flushes_input",
-                1,
+                2,
                 lambda console: (console.input_mode, console.shows_original_buffer),
                 (DEFAULT_INPUT_MODE, True),
                 id="flushes-input",
             ),
             pytest.param(
                 "restores_input_mode",
-                2,
+                1,
                 lambda console: (console.unread, console.shows_original_buffer),
                 ("", True),
                 id="restores-input-mode",
-            ),
-            pytest.param(
-                "closes_handles",
-                1,
-                lambda console: (console.shows_original_buffer, console.input_mode),
-                (True, DEFAULT_INPUT_MODE),
-                id="closes-handles",
             ),
             pytest.param(
                 "restores_active_buffer",
@@ -480,6 +554,25 @@ class TestFailedRestoration:
         assert captured.err == UNEXPECTED_FAILURE
         assert console.flush_attempts == flushes
         assert observe(console) == expected
+
+    def test_windows_buffer_that_never_closes_reports_safe_diagnostic_and_finishes_other_steps(self, capsys):
+        class _KeepsBuffersOpen(FakeKernel32):
+            def CloseHandle(self, handle: int) -> int:
+                self.closes_handles = handle not in self.buffers
+                return super().CloseHandle(handle)
+
+        console = _KeepsBuffersOpen(typed="".join(f"{entry}\r" for entry in ENTRIES["read"]) + "\r")
+
+        status = main(["read"], terminal=lambda: WindowsTerminalBackend(console))
+
+        captured = capsys.readouterr()
+        assert status == 1
+        assert captured.out == ""
+        assert captured.err == UNEXPECTED_FAILURE
+        assert console.close_attempts[-2:] == [*console.open_handles] * 2
+        assert console.flush_attempts == 1
+        assert console.shows_original_buffer
+        assert console.input_mode == DEFAULT_INPUT_MODE
 
     @posix_only
     def test_sighup_during_posix_flush_finishes_restoration_and_returns_129(
