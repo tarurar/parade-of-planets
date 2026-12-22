@@ -6,10 +6,13 @@ reproduce consoles whose standard output is redirected, that cannot create
 a buffer, that refuse the switch or a cursor move, that stop describing
 their buffers, or that report success without showing the new buffer. Further flags reproduce redirected standard
 input and consoles that cannot read or change the input mode, keep echoing
-after reporting success, or cannot report the mode once echo is off.
+after reporting success, cannot report the mode once echo is off, or fail to
+read input.
 
 ``typed`` holds what the observer types, delivered one UTF-16 code unit
-per read. Each buffer keeps the text written to it until it is erased.
+per read. Once all of it is read, a console that neither idles nor waits
+delivers Ctrl-D, so a scripted session ends. Each buffer keeps the text
+written to it until it is erased.
 ``while_waiting`` maps a position in ``typed`` to something that happens
 while the observatory waits for that code unit, such as another program
 on the same console showing a different buffer or turning echo back on.
@@ -103,6 +106,7 @@ class FakeKernel32:
     sets_input_mode: bool = True
     disables_echo: bool = True
     reports_hidden_input: bool = True
+    reads_input: bool = True
     input_mode: int = DEFAULT_INPUT_MODE
     typed: str = ""
     events: list[ConsoleEvent] = field(default_factory=list)
@@ -218,21 +222,22 @@ class FakeKernel32:
             self._idle_callback_ran = True
             event()
             return WAIT_OBJECT_0 if self._events else WAIT_TIMEOUT
-        if self.wait_on_empty or self._idle_callback_ran:
+        if self._idles:
             if milliseconds > 0:
                 time.sleep(min(milliseconds / 1000.0, 0.02))
             return WAIT_OBJECT_0 if self._events else WAIT_TIMEOUT
-        # Finite scripted consoles without wait_on_empty or an idle callback report EOF via ReadConsoleInputW.
+        # Finite scripted consoles without wait_on_empty or an idle callback deliver Ctrl-D via ReadConsoleInputW.
         return WAIT_OBJECT_0
 
     def ReadConsoleInputW(self, handle: int, buffer, length: int, events_read) -> int:
-        if handle != _CONSOLE_INPUT:
+        if handle != _CONSOLE_INPUT or not self.reads_input or length < 1:
             return 0
         if (event := self.while_waiting.pop(self._units_read, None)) is not None:
             event()
-        if not self._events or length < 1:
-            return 0
-        next_event = self._events.popleft()
+        ended = not self._events
+        if ended and self._idles:
+            raise AssertionError("The read would wait forever on an idle console.")
+        next_event = key_event("\x04") if ended else self._events.popleft()
         record = buffer.contents
         record.EventType = next_event.event_type
         record.Event.KeyEvent.bKeyDown = int(next_event.key_down)
@@ -241,14 +246,15 @@ class FakeKernel32:
         record.Event.KeyEvent.wVirtualScanCode = 0
         record.Event.KeyEvent.uChar.UnicodeChar = next_event.char_code
         record.Event.KeyEvent.dwControlKeyState = 0
-        if next_event.is_typing:
+        if next_event.is_typing and not ended:
             self._units_read += 1
         events_read.contents.value = 1
         return 1
 
     def ReadConsoleInputExW(self, handle: int, buffer, length: int, events_read, flags: int) -> int:
-        idles = self.wait_on_empty or self._idle_callback_ran
-        if flags & CONSOLE_READ_NOWAIT and handle == _CONSOLE_INPUT and not self._events and idles:
+        if handle != _CONSOLE_INPUT or not self.reads_input:
+            return 0
+        if flags & CONSOLE_READ_NOWAIT and not self._events and self._idles:
             events_read.contents.value = 0
             return 1
         return self.ReadConsoleInputW(handle, buffer, length, events_read)
@@ -325,6 +331,11 @@ class FakeKernel32:
             return 0
         self.closed.append(handle)
         return 1
+
+    @property
+    def _idles(self) -> bool:
+        """Whether an empty console keeps waiting for the observer instead of ending the input."""
+        return self.wait_on_empty or self._idle_callback_ran
 
     def _buffer(self, handle: int) -> ScreenBuffer | None:
         if handle in self.closed:

@@ -26,6 +26,7 @@ ENTRY = "fictional-sentinel-phrase-42"
 FAULTS = ["refused", "ignored", "unreadable", "unconfirmed"]
 ACTIVE_REPORT = b"\x1b[?1049;1$y"
 FLOOD_SIZE = 250_000
+FULL_TERMINAL = 20_480  # bytes; a Linux pseudo-terminal then has no room for a reply
 TYPED_AHEAD_SIZE = 1_000_000
 ALTERNATE_SCREEN_LOST = "Alternate screen lost during observation. Session stopped."
 HIDDEN_INPUT_LOST = "Hidden input lost during observation. Session stopped."
@@ -953,8 +954,18 @@ class TestTerminalHarness:
         assert not helper.is_alive()
         assert still_open == [True]
 
-    def test_leaving_the_device_stops_typing_that_nobody_reads(self):
+    def test_leaving_the_device_stops_typing_that_nobody_reads(self, monkeypatch):
+        submitted = 0
+
         with TerminalDevice(VirtualTerminal()) as device:
+            real_type = device.type
+
+            def count_typed(keys: str | bytes) -> None:
+                nonlocal submitted
+                real_type(keys)
+                submitted += len(keys)
+
+            monkeypatch.setattr(device, "type", count_typed)
             _hidden_backend(device)  # without line buffering, a full terminal makes further typing wait
             helper = device.type_when_shown("", "x" * 100_000)
             helper.join(0.3)
@@ -967,6 +978,28 @@ class TestTerminalHarness:
         rescue.cancel()
         assert waiting
         assert not helper.is_alive()
+        assert submitted < 50_000
+        assert elapsed < 1.0
+
+    def test_leaving_the_device_never_waits_for_a_reply_that_nobody_reads(self):
+        terminal = VirtualTerminal()
+
+        with TerminalDevice(terminal) as device:
+            _hidden_backend(device)
+            typing = device.type_when_shown("", "x" * FULL_TERMINAL)
+            typing.join(0.5)
+            os.write(device.fd, b"\x1b[?1049$p")
+            deadline = time.monotonic() + 5.0
+            while terminal.alternate_screen_requests != [QUERY] and time.monotonic() < deadline:
+                time.sleep(0.005)
+            asked = list(terminal.alternate_screen_requests)
+            rescue = threading.Timer(2.0, _flush_until_typed, args=(device, device._thread))
+            rescue.start()
+            started = time.monotonic()
+
+        elapsed = time.monotonic() - started
+        rescue.cancel()
+        assert asked == [QUERY]
         assert elapsed < 1.0
 
     def test_collecting_keys_stops_at_the_end_of_input(self):
@@ -1346,6 +1379,48 @@ class TestLineBufferingTurnedOnBeforeARead:
         assert after == before
 
 
+class TestDrainingBeforeRestoring:
+    def test_input_that_never_pauses_does_not_delay_restoring(self):
+        with TerminalDevice(VirtualTerminal()) as device:
+            backend = _hidden_backend(device)
+            stop = threading.Event()
+
+            def type_without_a_pause() -> None:
+                stops_at = time.monotonic() + 3.0  # so a drain without a limit fails instead of never ending
+                while not stop.is_set() and time.monotonic() < stops_at:
+                    device.type(b"x" * 100)
+
+            typist = threading.Thread(target=type_without_a_pause, daemon=True)
+            typist.start()
+            assert select.select([device.fd], [], [], 2.0)[0]
+            started = time.monotonic()
+            backend.restore_input()
+            elapsed = time.monotonic() - started
+            stop.set()
+            _flush_until_typed(device, typist)
+            echo = _echo_flags(device.fd)
+
+        assert elapsed < 1.0
+        assert echo
+
+    def test_leaving_an_idle_terminal_reads_nothing(self, monkeypatch):
+        real_read = os.read
+        reads: list[int] = []
+
+        with TerminalDevice(VirtualTerminal()) as device:
+
+            def record_read(fd: int, size: int) -> bytes:
+                if fd == device.fd:
+                    reads.append(size)
+                return real_read(fd, size)
+
+            backend = _hidden_backend(device)
+            monkeypatch.setattr(os, "read", record_read)
+            backend.restore_input()
+
+        assert reads == []
+
+
 class _Flood:
     """An unfinished escape sequence of ``FLOOD_SIZE`` bytes, typed in the background until stopped."""
 
@@ -1506,7 +1581,79 @@ class TestHiddenInputDuringTheObservation:
         assert not confirmed
 
 
+class _RecordingTerminal(VirtualTerminal):
+    """A terminal that keeps the program's output exactly as it arrived."""
+
+    def __init__(self) -> None:
+        super().__init__("supported")
+        self.output = b""
+
+    def feed(self, output: bytes) -> bytes:
+        self.output += output
+        return super().feed(output)
+
+
+class TestLinesShownDuringTheObservation:
+    @pytest.mark.parametrize("flag", ["ONLCR", "OPOST"])
+    def test_each_line_starts_at_the_left_edge_whatever_the_shell_set(self, flag):
+        terminal = _RecordingTerminal()
+
+        with TerminalDevice(terminal) as device:
+            settings = termios.tcgetattr(device.fd)
+            settings[1] &= ~getattr(termios, flag)
+            termios.tcsetattr(device.fd, termios.TCSANOW, settings)
+            before = termios.tcgetattr(device.fd)
+            with ProtectedTerminal(_backend(device)) as protected:
+                protected.write("January 24\nFebruary 9\n")
+            after = termios.tcgetattr(device.fd)
+
+        assert b"January 24\r\nFebruary 9\r\n" in terminal.output
+        assert after == before
+
+
+BYTE_ALTERING_FLAGS = [
+    "ISTRIP",
+    pytest.param("IUCLC", marks=pytest.mark.skipif(not hasattr(termios, "IUCLC"), reason="not defined here")),
+    "IGNCR",
+    "IXON",
+]
+
+
 class TestProtectedEntryDuringTheObservation:
+    @pytest.mark.parametrize("flag", BYTE_ALTERING_FLAGS)
+    def test_input_altered_after_the_prompt_stops_the_entry(self, flag):
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with (
+            TerminalDevice(terminal) as device,
+            pytest.raises(ProtectionLostError) as raised,
+            ProtectedTerminal(_backend(device)) as protected,
+        ):
+            device.type_when_shown(
+                "Gravitational constant: ",
+                "café under stars\r\x04",  # Ctrl-D ends an entry whose Enter never arrives
+                first=lambda: _turn_on_iflag(device.fd, getattr(termios, flag)),
+            )
+            protected.read_hidden_line("Gravitational constant: ")
+
+        assert str(raised.value) == HIDDEN_INPUT_LOST
+        assert terminal.alternate_screen == "Gravitational constant: "
+        assert terminal.normal_screen == PROMPT
+
+    @pytest.mark.parametrize("flag", BYTE_ALTERING_FLAGS)
+    def test_terminal_that_keeps_altering_input_is_refused(self, monkeypatch, flag):
+        real_tcsetattr = termios.tcsetattr
+        hazard = getattr(termios, flag)
+
+        def keep_altering(fd: int, when: int, settings: list[Any]) -> None:
+            real_tcsetattr(fd, when, [settings[0] | hazard, *settings[1:]])
+
+        with TerminalDevice(VirtualTerminal()) as device:
+            monkeypatch.setattr(termios, "tcsetattr", keep_altering)
+            confirmed = _backend(device).enable_hidden_input()
+
+        assert not confirmed
+
     def test_keys_typed_ahead_across_prompts_all_arrive(self):
         terminal = VirtualTerminal("supported", normal_screen=PROMPT)
 
@@ -1771,24 +1918,44 @@ class TestProtectedEntryDuringTheObservation:
         assert observed == [0]
         assert after == hazards
 
-    def test_restore_input_clears_python_buffers_even_without_hiding(self):
-        with TerminalDevice(VirtualTerminal("supported")) as device:
+    @pytest.mark.parametrize(
+        ("typed", "first", "typed_later", "later"),
+        [
+            pytest.param(b"\xc3", None, b"x", "x", id="unfinished-utf8"),
+            pytest.param(b"\x1b", None, b"[A", "[", id="lone-escape"),
+            pytest.param(b"\x1b[", None, b"A", "A", id="unfinished-escape-sequence"),
+            pytest.param(b"\x1b[" + b"1" * 50, None, b"\x1b[A", "UP", id="oversized-escape-sequence"),
+            pytest.param(b"\x1bx", "ESCAPE", b"y", "y", id="key-after-an-escape"),
+        ],
+    )
+    def test_restore_input_clears_python_buffers_even_without_hiding(self, typed, first, typed_later, later):
+        input_read, input_write = os.pipe()  # restoring leaves its unread bytes alone, unlike a hidden terminal's
+        backend = PosixTerminalBackend(input_read, input_write)
+
+        os.write(input_write, typed)
+        before = backend.read_key(timeout=0.02)
+        backend.restore_input()
+        os.write(input_write, typed_later)
+        after = backend.read_key(timeout=0.02)
+
+        os.close(input_read)
+        os.close(input_write)
+        assert before == first
+        assert after == later
+
+    def test_restore_input_clears_typing_held_back_by_a_check_even_without_hiding(self):
+        with TerminalDevice(VirtualTerminal("silent")) as device:
             backend = _backend(device)
-            backend._unread = b"x"
-            backend._typed_ahead = deque(b"secret")
-            backend._utf8_pending = b"\xc3"
-            backend._escape_pending = b"\x1b["
-            backend._escape_started = time.monotonic()
-            backend._escape_overflow = True
+            backend.enter_alternate_screen()
+            device.type("cat\r")
+            backend.confirm_alternate_screen()  # waits in vain for a reply, holding back what was typed
 
+            first = backend.read_key(timeout=0.02)
             backend.restore_input()
+            second = backend.read_key(timeout=0.02)
 
-            assert backend._unread is None
-            assert not backend._typed_ahead
-            assert backend._utf8_pending == b""
-            assert backend._escape_pending == b""
-            assert backend._escape_started is None
-            assert backend._escape_overflow is False
+        assert first == "c"
+        assert second is None
 
     def test_failed_tcsetattr_on_restore_still_flushes_and_propagates(self, monkeypatch):
         flushed: list[int] = []

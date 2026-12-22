@@ -662,6 +662,12 @@ def _hidden_console(console: FakeKernel32) -> WindowsTerminalBackend:
     return backend
 
 
+class _OlderConsole(FakeKernel32):
+    """A console on an older Windows version, which cannot read without waiting."""
+
+    ReadConsoleInputExW = None
+
+
 class TestWindowsReadKey:
     @pytest.mark.parametrize(
         ("typed", "keys"),
@@ -701,11 +707,12 @@ class TestWindowsReadKey:
 
         assert backend.read_key() == "EOF"
 
-    def test_redirected_input_reads_as_end_of_file(self):
+    def test_redirected_input_cannot_be_read(self):
         backend = WindowsTerminalBackend(FakeKernel32(console_input=False, typed="cat"))
         backend.enable_hidden_input()
 
-        assert backend.read_key() == "EOF"
+        with pytest.raises(OSError):
+            backend.read_key()
 
     def test_repeat_count_is_honored_for_characters_spaces_and_navigation(self):
         events = [
@@ -841,6 +848,20 @@ class TestWindowsReadKey:
         assert console.input_mode == DEFAULT_INPUT_MODE
         assert console.unread == ""
 
+    @pytest.mark.parametrize("console_type", [FakeKernel32, _OlderConsole], ids=["without-waiting", "older"])
+    def test_failed_read_reports_unexpected_failure_and_restores_console(self, capsys, console_type):
+        console = console_type(typed="secret", reads_input=False)
+
+        status = main(["interpret"], terminal=lambda: WindowsTerminalBackend(console))
+
+        captured = capsys.readouterr()
+        assert status == 1
+        assert captured.out == ""
+        assert captured.err == "Unexpected failure. The observatory stopped.\n"
+        assert console.shows_original_buffer
+        assert console.input_mode == DEFAULT_INPUT_MODE
+        assert console.unread == ""
+
     def test_read_key_timeout_skips_non_key_events_and_returns_none(self):
         events = [ConsoleEvent(event_type=FOCUS_EVENT), key_event(virtual_key=0x28, key_down=False)]
         backend = _hidden_console(FakeKernel32(events=events, wait_on_empty=True))
@@ -896,9 +917,6 @@ class TestWindowsReadKey:
         assert backend.read_key() == "a"
 
     def test_older_console_that_cannot_read_without_waiting_still_reads_keys(self):
-        class _OlderConsole(FakeKernel32):
-            ReadConsoleInputExW = None
-
         backend = _hidden_console(_OlderConsole(typed="a"))
 
         assert backend.read_key(timeout=0.05) == "a"

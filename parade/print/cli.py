@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import sys
-from typing import NoReturn
+from typing import Any, NoReturn
 
+from parade.cli import discard_unwritten_output
 from parade.print._range import validate_epoch_range
 
 _INVALID_ARGUMENTS = "Invalid printing arguments. Run 'parade-print --help' to see the options."
 _RENDER_FAILED = "Unable to write the ephemeris PDF."
+_OUTPUT_FAILED = "Unable to write to standard output."
 _PRINT_DEPENDENCY_MISSING = (
     "Printing requires the optional print dependency. Install with: pip install 'parade-of-planets[print]'."
 )
@@ -21,6 +23,12 @@ class _SafePrintParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         print(_INVALID_ARGUMENTS, file=sys.stderr)
         sys.exit(2)
+
+    def print_help(self, file: Any = None) -> None:
+        if file is None:
+            _show(self.format_help())
+        else:
+            super().print_help(file)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -84,7 +92,16 @@ def _handle_print(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     if args.output is None:
-        print(output)
+        _show(f"{output}\n")
+
+
+def _show(text: str) -> None:
+    try:
+        print(text, end="", flush=True)
+    except OSError:
+        discard_unwritten_output()
+        print(_OUTPUT_FAILED, file=sys.stderr)
+        sys.exit(1)
 
 
 def _default_filename(start: int, years: int) -> str:

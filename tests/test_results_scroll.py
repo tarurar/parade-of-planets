@@ -447,6 +447,20 @@ class TestScrollNavigation:
         assert rows[0] in pages[1]
         assert "Press Enter to exit" in pages[1]
 
+    @pytest.mark.parametrize(("key", "row"), [("UP", 0), ("HOME", 0), ("END", 2)])
+    def test_scrolling_leaves_a_row_that_does_not_fit(self, key: str, row: int) -> None:
+        rows = ['Epoch 2026    "cat"', 'Epoch 2027    " abcdefghij "', 'Epoch 2028    "a b"']
+        backend = _SnapshotBackend(keys=["DOWN", key, "ENTER"], size=(24, 2))
+
+        with ProtectedTerminal(backend) as terminal:
+            show_observation_results(terminal, rows)
+
+        assert [*backend.pages, backend.visible_screen] == [
+            'Epoch 2026    "cat"\nPress Enter to exit',
+            "Resize terminal.\nPress Enter to exit",
+            f"{rows[row]}\nPress Enter to exit",
+        ]
+
     def test_shrinking_while_idle_repacks_without_waiting_for_keypress(self) -> None:
         class _IdleShrinkingBackend(_SnapshotBackend):
             def read_key(self, timeout: float | None = None) -> str | None:

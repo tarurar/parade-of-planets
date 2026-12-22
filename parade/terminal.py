@@ -56,6 +56,9 @@ _ALTERNATE_SCREEN_REPORT_LEN = 11  # bytes; every report is this long
 _ALTERNATE_SCREEN_ACTIVE = frozenset({1, 3})  # DECRPM: set, permanently set
 _REPLY_TIMEOUT = 1.0  # seconds; leaves room for a remote session's round trip
 _READ_SIZE = 256
+_DRAIN_READ_SIZE = 4096
+_DRAIN_QUIET = 0.01  # seconds; a full terminal passes on what it still holds well within this
+_DRAIN_TIMEOUT = 0.2  # seconds; input that never pauses must not delay leaving
 _KEY_TIMEOUT = 0.1  # seconds; the bytes of a single key arrive together
 _MAX_ESCAPE_LENGTH = 32
 _INPUT_POLL_INTERVAL = 0.05  # seconds; detects hidden-input loss promptly while idle
@@ -471,7 +474,7 @@ class _ResultsState:
         return cls("paged", heights, offset, page_rows, max_offset, chrome)
 
     def handle_key(self, key: str, viewport: _ResultsViewport) -> Self:
-        if self.mode != "paged":
+        if self.mode == "single":
             return self
         next_offset = self._next_offset(key, viewport)
         if next_offset == self.offset:
@@ -618,7 +621,8 @@ class PosixTerminalBackend:
     timeout counts; silence, "reset" and "not recognized" do not.
 
     Hidden input counts only when the input settings, read back after turning
-    echo off, show neither echo nor newline echo. Redirected input never counts.
+    echo off, show neither echo nor newline echo, nor anything that alters or
+    drops typed bytes or pauses output. Redirected input never counts.
     Hidden input also turns line buffering off, so keys arrive one at a time.
 
     During the observation the same query confirms the alternate screen
@@ -684,7 +688,7 @@ class PosixTerminalBackend:
 
     def confirm_hidden_input(self) -> bool:
         try:
-            return _echo_off(termios.tcgetattr(self._input_fd))
+            return _hidden_input_intact(termios.tcgetattr(self._input_fd))
         except termios.error:  # also redirected input, which has no terminal settings
             return False
 
@@ -725,10 +729,14 @@ class PosixTerminalBackend:
     def _flush_and_restore(self, original: list[Any]) -> None:
         """Discard unread typing and restore the settings in one step, so nothing typed in between slips through.
 
+        That step discards only what the terminal has ready, and a Linux pseudo-terminal holds back more than
+        that. Drain the terminal first, or the rest would arrive, and be echoed, once the settings are back.
+
         If the terminal refuses, still try each step alone before reporting the refusal. The settings come first,
         so the flush also discards anything typed before they took effect. Flushing stays pending until both
         the settings restoration and the flush have succeeded.
         """
+        self._drain_input()
         try:
             self._restore_settings(original, termios.TCSAFLUSH)
             self._flush_pending = False
@@ -739,6 +747,16 @@ class PosixTerminalBackend:
                 termios.tcflush(self._input_fd, termios.TCIFLUSH)
                 self._flush_pending = self._original_input is not None
             raise
+
+    def _drain_input(self) -> None:
+        """Read and discard waiting input until it pauses, for a short time at most. A failure ends it early."""
+        deadline = time.monotonic() + _DRAIN_TIMEOUT
+        wait = 0.0
+        with contextlib.suppress(*_CLEANUP_ERRORS):
+            while time.monotonic() < deadline and select.select([self._input_fd], [], [], wait)[0]:
+                if not self._read_nonblocking(_DRAIN_READ_SIZE):
+                    return
+                wait = _DRAIN_QUIET
 
     def _flush_input(self) -> None:
         """Discard unread typing, which stays pending for another attempt until the terminal accepts it."""
@@ -935,9 +953,9 @@ class PosixTerminalBackend:
         hidden = _hidden_settings(settings)
         try:
             termios.tcsetattr(self._input_fd, termios.TCSANOW, hidden)
-            if not _echo_off(termios.tcgetattr(self._input_fd)):
+            if not _hidden_input_intact(termios.tcgetattr(self._input_fd)):
                 return False
-            # Flush only once echo is confirmed off, so typing echoed before that is discarded but refused
+            # Flush only once hidden input is confirmed, so typing echoed before that is discarded but refused
             # hiding never discards shell input. Nothing after the flush may refuse.
             termios.tcflush(self._input_fd, termios.TCIFLUSH)
             return True
@@ -983,9 +1001,13 @@ class PosixTerminalBackend:
         return answer
 
 
+def _iflag_hazards() -> int:
+    """Input flags that strip bytes, alter case, drop CR, or pause output."""
+    return int(termios.ISTRIP | int(getattr(termios, "IUCLC", 0)) | termios.IGNCR | termios.IXON)
+
+
 def _clean_iflag(iflag: int) -> int:
-    """Clear input flags that alter case, strip bytes, drop CR, or pause output."""
-    return int(iflag & ~(termios.ISTRIP | int(getattr(termios, "IUCLC", 0)) | termios.IGNCR | termios.IXON))
+    return iflag & ~_iflag_hazards()
 
 
 def _raw_input_settings(settings: list[Any], clear_lflag: int) -> list[Any]:
@@ -1003,8 +1025,18 @@ def _reply_settings(settings: list[Any]) -> list[Any]:
 
 
 def _hidden_settings(settings: list[Any]) -> list[Any]:
-    """Keep typing, newlines included, off the screen and pass on each key unchanged. Ctrl-C keeps working."""
-    return _raw_input_settings(settings, _echo_flags())
+    """Keep typing, newlines included, off the screen and pass on each key unchanged. Ctrl-C keeps working.
+
+    Each line shown starts at the left edge, even if the shell had turned that off.
+    """
+    iflag, oflag, *rest = _raw_input_settings(settings, _echo_flags())
+    return [iflag, oflag | termios.OPOST | termios.ONLCR, *rest]
+
+
+def _hidden_input_intact(settings: list[Any]) -> bool:
+    """Whether typing stays hidden and still reaches the observatory unchanged."""
+    iflag, *_ = settings
+    return _echo_off(settings) and not iflag & _iflag_hazards()
 
 
 def _echo_off(settings: list[Any]) -> bool:
@@ -1264,8 +1296,6 @@ class WindowsTerminalBackend:
         event = self._read_event(deadline)
         if event is _TIMED_OUT:
             return None
-        if event is None:
-            return EOF
         assert isinstance(event, str)
         if len(event) > 1:
             return event
@@ -1314,18 +1344,16 @@ class WindowsTerminalBackend:
             raise RuntimeError("The alternate screen buffer is not active.")
         return self._alternate
 
-    def _read_event(self, deadline: float | None = None) -> str | object | None:
-        """The next key name or UTF-16 code unit, ``_TIMED_OUT`` on timeout, or None at the end of input."""
+    def _read_event(self, deadline: float | None = None) -> str | object:
+        """The next key name or UTF-16 code unit, or ``_TIMED_OUT`` on timeout."""
         if self._pending:
             return self._pending.popleft()
         record = InputRecord()
         while True:
             if not self._wait_for_input(deadline):
                 return _TIMED_OUT
-            status = self._read_one_record(record, wait=deadline is None)
-            if status == "eof":
-                return None
-            if status == "record" and (event := self._decode_key_event(record)) is not None:
+            arrived = self._read_one_record(record, wait=deadline is None)
+            if arrived and (event := self._decode_key_event(record)) is not None:
                 return event
             if deadline is not None and time.monotonic() >= deadline:
                 return _TIMED_OUT
@@ -1341,8 +1369,11 @@ class WindowsTerminalBackend:
             return False
         raise OSError("The console could not wait for input.")
 
-    def _read_one_record(self, record: InputRecord, *, wait: bool = False) -> Literal["record", "empty", "eof"]:
-        """Read the next record, without waiting for one to arrive unless ``wait`` or on older Windows versions."""
+    def _read_one_record(self, record: InputRecord, *, wait: bool = False) -> bool:
+        """Read the next record and report whether there was one.
+
+        The read waits for a record only if ``wait`` or on older Windows versions.
+        """
         count = wintypes.DWORD()
         arguments = self._input, ctypes.pointer(record), 1, ctypes.pointer(count)
         read_without_waiting = None if wait else getattr(self._kernel32, "ReadConsoleInputExW", None)
@@ -1350,9 +1381,9 @@ class WindowsTerminalBackend:
             succeeded = self._kernel32.ReadConsoleInputW(*arguments)
         else:
             succeeded = read_without_waiting(*arguments, _CONSOLE_READ_NOWAIT)
-        if not succeeded:
-            return "eof"
-        return "record" if count.value else "empty"
+        if not succeeded:  # Ctrl-D and Ctrl-Z arrive as keys, so this is never the end of input.
+            raise OSError("The console could not read input.")
+        return bool(count.value)
 
     def _decode_key_event(self, record: InputRecord) -> str | None:
         """The key pressed, or the character composed with Alt and the numeric keypad once Alt is released."""
