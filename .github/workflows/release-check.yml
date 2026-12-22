@@ -23,7 +23,7 @@ jobs:
           - os: ubuntu-latest
             expected_platform: linux
             cov_fail_under: 90
-          - os: macos-latest
+          - os: macos-15-intel
             expected_platform: darwin
             cov_fail_under: 90
           - os: windows-latest
