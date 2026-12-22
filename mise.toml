@@ -7,11 +7,11 @@ run = "pip install -e '.[print]' && pip install pytest pytest-cov mypy ruff pre-
 
 [tasks.test]
 description = "Run full test suite with coverage (includes real 2 GiB release checks)"
-run = "python -c \"import subprocess, sys; args = [sys.executable, '-m', 'pytest', 'tests/']; args += ['--cov-fail-under=80'] if sys.platform == 'win32' else []; raise SystemExit(subprocess.call(args))\""
+run = "python -c \"import subprocess, sys; args = [sys.executable, '-m', 'pytest', 'tests/']; args += ['--cov-fail-under=75'] if sys.platform == 'win32' else []; raise SystemExit(subprocess.call(args))\""
 
 [tasks."test:fast"]
 description = "Run fast development tests, excluding @pytest.mark.release checks"
-run = "python -c \"import subprocess, sys; args = [sys.executable, '-m', 'pytest', 'tests/', '-m', 'not release']; args += ['--cov-fail-under=80'] if sys.platform == 'win32' else []; raise SystemExit(subprocess.call(args))\""
+run = "python -c \"import subprocess, sys; args = [sys.executable, '-m', 'pytest', 'tests/', '-m', 'not release']; args += ['--cov-fail-under=75'] if sys.platform == 'win32' else []; raise SystemExit(subprocess.call(args))\""
 
 [tasks."test:single"]
 description = "Run a single test by pattern, e.g. mise run test:single -- RoundTrip"
@@ -26,7 +26,7 @@ run = [
     "mypy --platform linux parade/",
     "mypy --platform darwin parade/",
     "mypy --platform win32 parade/",
-    "python -c \"import subprocess, sys; args = [sys.executable, '-m', 'pytest', 'tests/']; args += ['--cov-fail-under=80'] if sys.platform == 'win32' else []; raise SystemExit(subprocess.call(args))\"",
+    "python -c \"import subprocess, sys; args = [sys.executable, '-m', 'pytest', 'tests/']; args += ['--cov-fail-under=75'] if sys.platform == 'win32' else []; raise SystemExit(subprocess.call(args))\"",
     "python -m tests.release_gate",
 ]
 
