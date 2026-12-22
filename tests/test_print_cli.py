@@ -396,3 +396,32 @@ class TestPrintEntryPoints:
         assert _SENTINEL not in result.stdout + result.stderr
         assert "Traceback" not in result.stdout + result.stderr
         assert list(workdir.iterdir()) == []
+
+    def test_absent_stdout_in_process_reports_safe_output_failure(self, capsys, monkeypatch):
+        monkeypatch.setattr(sys, "stdout", None)
+
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--help"])
+
+        captured = capsys.readouterr()
+        assert excinfo.value.code == 1
+        assert captured.err == "Unable to write to standard output.\n"
+        assert "Traceback" not in captured.err
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX preexec_fn closes fd 1 before Python initializes stdout")
+    @pytest.mark.parametrize("command", _ENTRY_POINTS)
+    def test_closed_stdout_fd_reports_safe_output_failure(self, tmp_path, command):
+        result = subprocess.run(
+            [*command(), "--help"],
+            cwd=tmp_path,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=lambda: os.close(1),
+            check=False,
+        )
+
+        assert result.returncode == 1
+        assert result.stderr == "Unable to write to standard output.\n"
+        assert "Traceback" not in result.stderr

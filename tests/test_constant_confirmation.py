@@ -8,7 +8,7 @@ import pytest
 
 from parade import observatory
 from parade.cli import main
-from parade.constant import validate_new_gravitational_constant
+from parade.constant import normalize_gravitational_constant_text, validate_new_gravitational_constant
 from parade.errors import UnsupportedUnicodeError, WeakGravitationalConstantError
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
 from tests.test_cli import EPOCH_REMINDER
@@ -31,8 +31,11 @@ DISMISS = ["ENTER"]
 
 
 class TestNewConstantLength:
-    def test_decomposed_fifteen_character_fixture_has_sixteen_code_points(self):
-        assert len(CAFE_DECOMPOSED_FIFTEEN) == 16
+    def test_decomposed_sixteen_code_point_entry_normalizes_to_fifteen_characters(self):
+        normalized = normalize_gravitational_constant_text(CAFE_DECOMPOSED_FIFTEEN)
+
+        assert len(normalized) == 15
+        assert normalized == "caf\u00e9 under star"
 
     @pytest.mark.parametrize(
         "phrase",

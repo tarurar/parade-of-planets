@@ -126,7 +126,13 @@ class TestNewConstantWeakList:
     def test_case_spaces_and_punctuation_remain_significant(self, phrase):
         assert validate_new_gravitational_constant(phrase) == phrase
 
-    def test_unassigned_code_point_stops_before_weak_list_check(self):
+    def test_unassigned_code_point_stops_before_weak_list_check(self, monkeypatch):
+        class _ForbiddenLookup:
+            def __contains__(self, item: object) -> bool:
+                raise AssertionError("weak list consulted before Unicode check")
+
+        monkeypatch.setattr(weak_constants, "COMMON_WEAK_CONSTANTS", _ForbiddenLookup())
+
         with pytest.raises(UnsupportedUnicodeError):
             validate_new_gravitational_constant("password12345678\u0378")
 
@@ -178,7 +184,13 @@ class TestNewObservationWeakList:
 
 
 class TestReadingIgnoresWeakList:
-    def test_normalization_never_consults_weak_list(self):
+    def test_normalization_never_consults_weak_list(self, monkeypatch):
+        class _ForbiddenLookup:
+            def __contains__(self, item: object) -> bool:
+                raise AssertionError("weak list consulted during normalization")
+
+        monkeypatch.setattr(weak_constants, "COMMON_WEAK_CONSTANTS", _ForbiddenLookup())
+
         assert normalize_gravitational_constant("correct horse battery staple") == b"correct horse battery staple"
 
     def test_existing_chart_gives_same_real_reading_before_and_after_list_update(self, monkeypatch):

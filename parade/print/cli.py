@@ -96,6 +96,9 @@ def _handle_print(args: argparse.Namespace) -> None:
 
 
 def _show(text: str) -> None:
+    if sys.stdout is None:
+        print(_OUTPUT_FAILED, file=sys.stderr)
+        sys.exit(1)
     try:
         print(text, end="", flush=True)
     except OSError:
