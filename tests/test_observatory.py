@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import pytest
 from argon2.exceptions import HashingError
 
@@ -287,3 +290,17 @@ class TestPackageExports:
 
         with pytest.raises(AttributeError):
             _ = parade.nonexistent_export  # type: ignore[attr-defined]
+
+    def test_importing_parade_defers_loading_observatory_model02_and_argon2(self):
+        script = (
+            "import sys, parade\n"
+            "for name in ('parade.observatory', 'parade.model02', 'argon2', '_argon2_cffi_bindings'):\n"
+            "    assert name not in sys.modules, f'eagerly loaded {name}'\n"
+            "fn = parade.observe_phase\n"
+            "assert callable(fn)\n"
+            "assert 'parade.observatory' in sys.modules\n"
+        )
+
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+
+        assert result.returncode == 0, result.stderr

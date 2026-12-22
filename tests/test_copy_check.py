@@ -212,10 +212,24 @@ class TestCopyCheckCountAndMalformedEntries:
             ),
             pytest.param(
                 "cat",
-                ",".join(["1"] * 13),
+                "24,9,9," + ",".join(["1"] * 10),
                 "Expected 3 phases, entered 13. Too many cycles entered.\n",
                 "24,9,9",
                 id="more-than-twelve",
+            ),
+            pytest.param(
+                "cat",
+                "24,9,10,1",
+                "Expected 3 phases, entered 4. Extra April.\nMismatch in March: expected 9, entered 10.\n",
+                "24,9,9",
+                id="extra-and-mismatch",
+            ),
+            pytest.param(
+                "cat",
+                "25,9",
+                "Expected 3 phases, entered 2. Missing March.\nMismatch in January: expected 24, entered 25.\n",
+                "24,9,9",
+                id="missing-and-mismatch",
             ),
         ],
     )

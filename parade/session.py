@@ -124,10 +124,10 @@ def _check_copied_chart(terminal: ProtectedTerminal, chart: Sequence[tuple[int, 
 def _copy_check_discrepancies(entry: str, chart: Sequence[tuple[int, int]]) -> list[str]:
     """Return safe discrepancy messages for a hand-copied phase line, or an empty list on match."""
     fields = entry.split(",")
-    if len(fields) != len(chart):
-        return [_copy_check_count_message(len(chart), len(fields))]
     messages: list[str] = []
-    for (cycle, expected), field in zip(chart, fields, strict=True):
+    if len(fields) != len(chart):
+        messages.append(_copy_check_count_message(len(chart), len(fields)))
+    for (cycle, expected), field in zip(chart, fields, strict=False):
         message = _compare_copied_phase(cycle, expected, field)
         if message is not None:
             messages.append(message)

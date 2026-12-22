@@ -365,7 +365,7 @@ OBSOLETE_OPTIONS = [
 OBSOLETE_SWITCHES = ["--ephemeris", "-e", "--no-color"]
 
 
-def _obsolete_invocations() -> list[list[str]]:
+def _obsolete_invocations() -> list[tuple[list[str], list[str]]]:
     invocations: list[list[str]] = []
     for index, option in enumerate(OBSOLETE_OPTIONS):
         command = COMMANDS[index % len(COMMANDS)]
@@ -373,12 +373,16 @@ def _obsolete_invocations() -> list[list[str]]:
         invocations += [[command, option, SENTINEL], [command, attached], [option, SENTINEL]]
     invocations += [[COMMANDS[index % len(COMMANDS)], switch] for index, switch in enumerate(OBSOLETE_SWITCHES)]
     invocations += [["chart", f"@{SENTINEL}.txt"], ["read", "--", SENTINEL]]
-    return invocations
+    return [(arguments, [arg for arg in arguments if arg not in COMMANDS]) for arguments in invocations]
 
 
 class TestRejectedInvocation:
-    @pytest.mark.parametrize("arguments", _obsolete_invocations(), ids=" ".join)
-    def test_obsolete_option_is_refused_without_repeating_it(self, tmp_path, parade, arguments):
+    @pytest.mark.parametrize(
+        ("arguments", "rejected"),
+        _obsolete_invocations(),
+        ids=lambda value: " ".join(value),
+    )
+    def test_obsolete_option_is_refused_without_repeating_it(self, tmp_path, parade, arguments, rejected):
         terminal = VirtualTerminal("supported", normal_screen=SHELL)
         workspace = _workspace(tmp_path)
 
@@ -389,9 +393,8 @@ class TestRejectedInvocation:
         assert terminal.alternate_screen_requests == []
         assert message.count("\n") == 1
         assert "Traceback" not in message
-        for argument in arguments:
-            if argument not in COMMANDS:
-                assert argument not in message
+        for argument in rejected:
+            assert argument not in message
         assert SENTINEL not in message
         assert _files(workspace) == {}
 
