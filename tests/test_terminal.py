@@ -9,7 +9,14 @@ import pytest
 from parade.cli import main
 from parade.errors import AlternateScreenRequiredError, HiddenInputRequiredError, ProtectionLostError
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal, WindowsTerminalBackend, system_terminal
-from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FOCUS_EVENT, ConsoleEvent, FakeKernel32, key_event
+from tests.fake_kernel32 import (
+    DEFAULT_INPUT_MODE,
+    ENABLE_LINE_INPUT,
+    FOCUS_EVENT,
+    ConsoleEvent,
+    FakeKernel32,
+    key_event,
+)
 from tests.fake_terminal import (
     ALTERNATE_SCREEN_LOST,
     HIDDEN_INPUT_LOST,
@@ -515,7 +522,7 @@ class TestLostProtection:
             terminal.read_hidden_line("Gravitational constant: ")
 
         assert str(raised.value) == HIDDEN_INPUT_LOST_MESSAGE
-        assert backend.requests == ["enter", "hide", "restore", "leave"]
+        assert backend.requests == ["enter", "hide", "restore", "leave", "restore", "leave"]
 
 
 class TestWindowsConsole:
@@ -804,6 +811,19 @@ class TestWindowsReadKey:
         assert console.input_mode == DEFAULT_INPUT_MODE
         assert console.shows_original_buffer
 
+    def test_shell_input_survives_when_hiding_and_its_first_restoration_are_refused(self):
+        console = FakeKernel32(typed="ls\r", sets_input_mode=False)
+        backend = WindowsTerminalBackend(console)
+        confirmed = backend.enable_hidden_input()
+        console.sets_input_mode = True
+        console.input_mode &= ~ENABLE_LINE_INPUT
+
+        backend.restore_input()
+
+        assert not confirmed
+        assert console.input_mode == DEFAULT_INPUT_MODE
+        assert console.unread == "ls\r"
+
     def test_failed_flush_still_restores_input_mode_and_raises(self):
         console = FakeKernel32(flushes_input=False)
         backend = _hidden_console(console)
@@ -952,6 +972,33 @@ class TestWindowsWrite:
         backend.write("Observation results 🪐 café\n")
 
         assert console.shown_buffer.text == "Observation results 🪐 café\n"
+
+    @pytest.mark.parametrize(
+        ("lose", "message"),
+        [
+            pytest.param(FakeKernel32.show_original_buffer, ALTERNATE_SCREEN_LOST_MESSAGE, id="alternate-screen"),
+            pytest.param(FakeKernel32.turn_echo_on, HIDDEN_INPUT_LOST_MESSAGE, id="hidden-input"),
+        ],
+    )
+    def test_protection_lost_during_a_partial_write_stops_before_the_rest(self, lose, message):
+        class _LosesProtectionOnWriting(FakeKernel32):
+            def WriteConsoleW(self, handle: int, text: str, count: int, written, reserved) -> int:
+                shown = super().WriteConsoleW(handle, text, count, written, reserved)
+                lose(self)
+                return shown
+
+        heading = "Observation results\n\n"
+        console = _LosesProtectionOnWriting(write_limit=len(heading))
+
+        with (
+            pytest.raises(ProtectionLostError) as raised,
+            ProtectedTerminal(WindowsTerminalBackend(console)) as protected,
+        ):
+            protected.show_scrollable_results("Observation results", ['Epoch 2026    "cat"'])
+
+        assert str(raised.value) == message
+        assert [buffer.transcript for buffer in console.created_buffers] == [heading]
+        assert console.original_buffer.transcript == ""
 
     @pytest.mark.parametrize("console", [FakeKernel32(writes_console=False), FakeKernel32(write_limit=0)])
     def test_refused_write_stops_the_observation(self, console):

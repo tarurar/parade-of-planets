@@ -131,8 +131,10 @@ def _launch(arguments: list[str], terminal: Callable[[], TerminalBackend]) -> in
 def _run_session(name: str, terminal: Callable[[], TerminalBackend]) -> None:
     run = _session(name)
     with (
-        _TerminationGuard() as termination,
-        # A signal can arrive before __exit__ runs its first line; closing then still restores the terminal.
+        # A signal can arrive before __exit__ runs its first line; closing then still restores the handlers
+        # and the terminal.
+        contextlib.closing(_TerminationGuard()) as guard,
+        guard as termination,
         contextlib.closing(ProtectedTerminal(terminal(), cleanup_guard=termination.defer)) as protected,
         protected,
     ):
@@ -179,6 +181,10 @@ class _TerminationGuard:
         except BaseException:
             self._restore_handlers()  # _handle interrupted the first attempt and left every guarded signal ignored.
             raise
+
+    def close(self) -> None:
+        """Put the earlier handlers back if a signal kept ``__exit__`` from starting. Otherwise change nothing."""
+        self._restore_handlers()
 
     def _restore_handlers(self) -> None:
         for sig, handler in self._previous.items():

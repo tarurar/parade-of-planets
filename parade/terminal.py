@@ -49,7 +49,8 @@ _CLEANUP_ERRORS: tuple[type[BaseException], ...] = (OSError,) if termios is None
 _ENTER_ALTERNATE_SCREEN = b"\x1b[?1049h"
 _LEAVE_ALTERNATE_SCREEN = b"\x1b[?1049l"
 _QUERY_ALTERNATE_SCREEN = b"\x1b[?1049$p"
-_ALTERNATE_SCREEN_REPORT = re.compile(rb"\x1b\[\?1049;(\d+)\$y")
+_ALTERNATE_SCREEN_REPORT = re.compile(rb"\x1b\[\?1049;([0-4])\$y")
+_ALTERNATE_SCREEN_REPORT_LEN = 11  # bytes; every report is this long
 _ALTERNATE_SCREEN_ACTIVE = frozenset({1, 3})  # DECRPM: set, permanently set
 _REPLY_TIMEOUT = 1.0  # seconds; leaves room for a remote session's round trip
 _READ_SIZE = 256
@@ -213,13 +214,15 @@ class ProtectedTerminal:
     ) -> None:
         self._backend = backend
         self._active = False
-        self._held = False
+        self._input_held = False
+        self._screen_held = False
         self._poll_interval = poll_interval
         self._screen_check_every = max(1, math.ceil(screen_check_interval / max(poll_interval, 1e-9)))
         self._cleanup_guard = cleanup_guard
 
     def __enter__(self) -> Self:
-        self._held = True
+        self._input_held = True
+        self._screen_held = True
         try:
             self._protect()
             self._active = True
@@ -241,9 +244,12 @@ class ProtectedTerminal:
         self._release(suppress_errors=True)
 
     def write(self, text: str) -> None:
-        """Show text on the alternate screen."""
+        """Show text on the alternate screen, confirming both protections again if only part of it goes out."""
         self.verify_protections()
-        self._backend.write(text)
+        if isinstance(self._backend, PosixTerminalBackend | WindowsTerminalBackend):
+            self._backend.write(text, before_retry=self.verify_protections)
+        else:
+            self._backend.write(text)
 
     def write_line(self, text: str = "") -> None:
         """Show text on the alternate screen and end the line."""
@@ -383,28 +389,30 @@ class ProtectedTerminal:
             raise HiddenInputRequiredError
 
     def _release(self, *, suppress_errors: bool) -> None:
-        """Restore the terminal once, even if a signal arrives before the cleanup guard defers it.
+        """Restore the terminal, trying once more whatever a failure or a signal left undone.
 
-        Such a signal is the last one: the guard's owner ignores any other, so the second attempt completes.
+        A signal can still arrive before the cleanup guard defers it. Such a signal is the last one: the guard's
+        owner ignores any other, so the second attempt, or ``close`` if the signal came just before it, completes.
         """
         try:
             self._active = False
             with self._cleanup_guard():
                 self._release_backend(suppress_errors=suppress_errors)
-        except BaseException:
+        finally:
             with self._cleanup_guard():
                 self._release_backend(suppress_errors=True)
-            raise
+                self._input_held = self._screen_held = False  # A lasting failure gets no third attempt.
 
     def _release_backend(self, *, suppress_errors: bool) -> None:
-        if not self._held:
-            return
         with contextlib.suppress(*(_CLEANUP_ERRORS if suppress_errors else ())):
             try:
-                self._backend.restore_input()
+                if self._input_held:
+                    self._backend.restore_input()
+                    self._input_held = False
             finally:
-                self._held = False
-                self._backend.leave_alternate_screen()
+                if self._screen_held:
+                    self._backend.leave_alternate_screen()
+                    self._screen_held = False
 
 
 @dataclass(frozen=True)
@@ -448,7 +456,7 @@ class _ResultsState:
         if _single_screen_lines(viewport, rows) <= viewport.rows:
             return cls("single", (), 0, len(rows), 0, _CHROME_OPTIONS[0])
         heights = tuple(_wrapped_lines(row, viewport.cols) for row in rows)
-        max_offset = _max_scroll_offset(heights, viewport)
+        max_offset = _earliest_page_start(heights, len(heights), viewport)
         return cls._at_offset(heights, min(max(0, offset), max_offset), max_offset, viewport)
 
     @classmethod
@@ -551,29 +559,15 @@ def _visible_page(heights: Sequence[int], offset: int, viewport: _ResultsViewpor
     return count, chrome
 
 
-def _max_scroll_offset(heights: Sequence[int], viewport: _ResultsViewport) -> int:
-    total = len(heights)
-    if total == 0:
-        return 0
-    max_offset = total - 1
-    for candidate in range(total - 1, -1, -1):
+def _earliest_page_start(heights: Sequence[int], end: int, viewport: _ResultsViewport) -> int:
+    """The first row of the longest run of rows before ``end`` that one page shows whole."""
+    start = max(0, end - 1)
+    for candidate in range(end - 1, -1, -1):
         count, _ = _visible_page(heights, candidate, viewport)
-        if candidate + count < total:
+        if candidate + count < end:
             break
-        max_offset = candidate
-    return max_offset
-
-
-def _page_up_offset(heights: Sequence[int], offset: int, viewport: _ResultsViewport) -> int:
-    if offset <= 0:
-        return 0
-    target = offset - 1
-    for candidate in range(offset - 1, -1, -1):
-        count, _ = _visible_page(heights, candidate, viewport)
-        if candidate + count < offset:
-            break
-        target = candidate
-    return target
+        start = candidate
+    return start
 
 
 def _scroll_offset(
@@ -592,7 +586,7 @@ def _scroll_offset(
     if key in (PAGE_DOWN, " "):
         return min(max_offset, offset + max(1, page_rows))
     if key == PAGE_UP:
-        return _page_up_offset(heights, offset, viewport)
+        return _earliest_page_start(heights, offset, viewport)
     if key == HOME:
         return 0
     if key == END:
@@ -648,6 +642,7 @@ class PosixTerminalBackend:
         self._switched = False
         self._startup_input: list[Any] | None = None
         self._original_input: list[Any] | None = None
+        self._input_hidden = False
         self._unread: bytes | None = None
         self._typed_ahead: deque[int] = deque()
         self._utf8_pending = b""
@@ -673,8 +668,8 @@ class PosixTerminalBackend:
 
     def leave_alternate_screen(self) -> None:
         if self._switched:
-            self._switched = False
             _write_all(self._output_fd, _LEAVE_ALTERNATE_SCREEN)
+            self._switched = False
 
     def enable_hidden_input(self) -> bool:
         if not os.isatty(self._input_fd):
@@ -684,11 +679,11 @@ class PosixTerminalBackend:
             self._original_input = termios.tcgetattr(self._input_fd)
         except termios.error:
             return False
-        hidden = self._hide_input(self._original_input)
-        if not hidden:
+        self._input_hidden = self._hide_input(self._original_input)
+        if not self._input_hidden:
             with contextlib.suppress(termios.error):
                 self._restore_settings(self._original_input)
-        return hidden
+        return self._input_hidden
 
     def confirm_hidden_input(self) -> bool:
         try:
@@ -700,7 +695,11 @@ class PosixTerminalBackend:
         self._discard_buffered_input()
         first_error: BaseException | None = None
         if self._original_input is not None:
-            first_error = self._flush_and_restore(self._original_input)
+            restore = self._flush_and_restore if self._input_hidden else self._restore_settings
+            try:
+                restore(self._original_input)
+            except termios.error as error:
+                first_error = error
         if self._startup_input is not None:
             try:
                 termios.tcsetattr(self._input_fd, termios.TCSANOW, self._startup_input)
@@ -719,18 +718,19 @@ class PosixTerminalBackend:
         self._escape_started = None
         self._escape_overflow = False
 
-    def _flush_and_restore(self, original: list[Any]) -> BaseException | None:
-        first_error: BaseException | None = None
+    def _flush_and_restore(self, original: list[Any]) -> None:
+        """Discard unread typing and restore the settings in one step, so nothing typed in between slips through.
+
+        If the terminal refuses, still try each step alone before reporting the refusal.
+        """
         try:
-            termios.tcflush(self._input_fd, termios.TCIFLUSH)
-        except termios.error as error:
-            first_error = error
-        try:
-            self._restore_settings(original)
-        except termios.error as error:
-            if first_error is None:
-                first_error = error
-        return first_error
+            self._restore_settings(original, termios.TCSAFLUSH)
+        except termios.error:
+            with contextlib.suppress(termios.error):
+                termios.tcflush(self._input_fd, termios.TCIFLUSH)
+            with contextlib.suppress(termios.error):
+                self._restore_settings(original)
+            raise
 
     def read_key(self, timeout: float | None = None) -> str | None:
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -753,8 +753,9 @@ class PosixTerminalBackend:
         character = byte.decode("ascii")
         return _CONTROL_KEYS.get(character, character)
 
-    def write(self, text: str) -> None:
-        _write_all(self._output_fd, text.encode("utf-8", "replace"))
+    def write(self, text: str, *, before_retry: Callable[[], None] | None = None) -> None:
+        """Show text, calling ``before_retry`` each time the terminal took only part of it."""
+        _write_all(self._output_fd, text.encode("utf-8", "replace"), before_retry=before_retry)
 
     def clear_screen(self) -> None:
         _write_all(self._output_fd, _CLEAR_SCREEN)
@@ -865,20 +866,23 @@ class PosixTerminalBackend:
     def _read_ready_chunk(self, size: int) -> bytes | None:
         """Up to ``size`` bytes of input reported ready, ``b""`` at its end, or None if a flush took it.
 
-        An empty read means either a flush or the end of input, and only the end stays ready. Input
-        arriving after the empty read looks ready too, so read again before calling it the end.
+        An empty read from a terminal means either a flush or a hangup, and only a hangup shows when polling.
+        Input may arrive just after the empty read, so read once more before reporting either.
         """
-        for _ in range(2):
-            if chunk := os.read(self._input_fd, size):
-                return chunk
-            if not select.select([self._input_fd], [], [], 0)[0]:
-                return None
-        return b""
+        if chunk := os.read(self._input_fd, size):
+            return chunk
+        if not os.isatty(self._input_fd):
+            return b""
+        state = _input_state(self._input_fd)
+        if state == "idle":
+            return None
+        return os.read(self._input_fd, size) or (b"" if state == "hung up" else None)
 
-    def _restore_settings(self, original: list[Any]) -> None:
+    def _restore_settings(self, original: list[Any], when: int | None = None) -> None:
         """Restore the settings, keeping them for another attempt until the terminal accepts them."""
-        termios.tcsetattr(self._input_fd, termios.TCSANOW, original)
+        termios.tcsetattr(self._input_fd, termios.TCSANOW if when is None else when, original)
         self._original_input = None
+        self._input_hidden = False
 
     def _keep(self, byte: bytes | None) -> None:
         """Hold back a byte that belongs to the next key."""
@@ -924,9 +928,10 @@ class PosixTerminalBackend:
                 continue
             if not chunk:
                 break  # the terminal hung up
-            unfinished = max(0, received.rfind(b"\x1b"))  # a report split across reads starts here at the earliest
+            # A report split across reads starts here at the earliest.
+            start = max(0, len(received) - (_ALTERNATE_SCREEN_REPORT_LEN - 1))
             received += chunk
-            if report := _ALTERNATE_SCREEN_REPORT.search(received, unfinished):
+            if report := _ALTERNATE_SCREEN_REPORT.search(received, start):
                 answer = int(report.group(1))
                 del received[report.start() : report.end()]
         if keep_typed:
@@ -939,22 +944,23 @@ def _clean_iflag(iflag: int) -> int:
     return int(iflag & ~(termios.ISTRIP | int(getattr(termios, "IUCLC", 0)) | termios.IGNCR | termios.IXON))
 
 
-def _reply_settings(settings: list[Any]) -> list[Any]:
-    """Let the reply through byte by byte without echoing it onto the screen or pausing output."""
+def _raw_input_settings(settings: list[Any], clear_lflag: int) -> list[Any]:
+    """Pass on each byte unchanged as it arrives, never waiting in a read, with ``clear_lflag`` turned off as well."""
     iflag, oflag, cflag, lflag, ispeed, ospeed, cc = settings
     cc = list(cc)
     cc[termios.VMIN] = 0
     cc[termios.VTIME] = 0
-    return [_clean_iflag(iflag), oflag, cflag, lflag & ~(termios.ICANON | termios.ECHO), ispeed, ospeed, cc]
+    return [_clean_iflag(iflag), oflag, cflag, lflag & ~(termios.ICANON | clear_lflag), ispeed, ospeed, cc]
+
+
+def _reply_settings(settings: list[Any]) -> list[Any]:
+    """Let the reply through byte by byte without echoing it onto the screen or pausing output."""
+    return _raw_input_settings(settings, termios.ECHO)
 
 
 def _hidden_settings(settings: list[Any]) -> list[Any]:
     """Keep typing, newlines included, off the screen and pass on each key unchanged. Ctrl-C keeps working."""
-    iflag, oflag, cflag, lflag, ispeed, ospeed, cc = settings
-    cc = list(cc)
-    cc[termios.VMIN] = 0
-    cc[termios.VTIME] = 0
-    return [_clean_iflag(iflag), oflag, cflag, lflag & ~(_echo_flags() | termios.ICANON), ispeed, ospeed, cc]
+    return _raw_input_settings(settings, _echo_flags())
 
 
 def _echo_off(settings: list[Any]) -> bool:
@@ -975,9 +981,25 @@ def _remaining(deadline: float | None) -> float | None:
     return None if deadline is None else max(0.0, deadline - time.monotonic())
 
 
-def _write_all(fd: int, data: bytes) -> None:
+def _input_state(fd: int) -> Literal["idle", "ready", "hung up"]:
+    if sys.platform == "win32":  # pragma: no cover - Windows cannot poll its console
+        raise OSError("This system cannot poll a terminal.")
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    events = next((events for _, events in poll.poll(0)), 0)
+    if events & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+        return "hung up"
+    return "ready" if events & select.POLLIN else "idle"
+
+
+def _write_all(fd: int, data: bytes, *, before_retry: Callable[[], None] | None = None) -> None:
     while data:
-        data = data[os.write(fd, data) :]
+        written = os.write(fd, data)
+        if written <= 0:
+            raise OSError("The terminal refused to accept the observation.")
+        data = data[written:]
+        if data and before_retry is not None:
+            before_retry()
 
 
 class Coord(ctypes.Structure):
@@ -1114,6 +1136,7 @@ class WindowsTerminalBackend:
         self._alternate: Handle = None
         self._input: Handle = None
         self._original_input_mode: int | None = None
+        self._input_hidden = False
         self._pending: deque[str] = deque()
         self._pending_high_surrogate: str | None = None
 
@@ -1133,11 +1156,11 @@ class WindowsTerminalBackend:
         return self._alternate is not None and self._alternate_screen_active()
 
     def leave_alternate_screen(self) -> None:
-        if self._alternate is None:
-            return
+        activated = self._original is None or bool(self._kernel32.SetConsoleActiveScreenBuffer(self._original))
+        if activated:
+            self._original = None  # Until then another attempt can still show the previous screen.
         alternate, self._alternate = self._alternate, None
-        activated = bool(self._kernel32.SetConsoleActiveScreenBuffer(self._original))
-        closed = bool(self._kernel32.CloseHandle(alternate))
+        closed = alternate is None or bool(self._kernel32.CloseHandle(alternate))
         if not (activated and closed):
             raise OSError("The console could not restore the previous screen.")
 
@@ -1147,10 +1170,10 @@ class WindowsTerminalBackend:
         if self._original_input_mode is None:
             return False
         hidden_mode = self._original_input_mode & ~(_ENABLE_ECHO_INPUT | _ENABLE_LINE_INPUT)
-        hidden = bool(self._kernel32.SetConsoleMode(self._input, hidden_mode)) and self._echo_off()
-        if not hidden:
+        self._input_hidden = bool(self._kernel32.SetConsoleMode(self._input, hidden_mode)) and self._echo_off()
+        if not self._input_hidden:
             self._restore_mode(self._original_input_mode)
-        return hidden
+        return self._input_hidden
 
     def confirm_hidden_input(self) -> bool:
         return self._echo_off()
@@ -1160,7 +1183,7 @@ class WindowsTerminalBackend:
         self._pending_high_surrogate = None
         if self._original_input_mode is None:
             return
-        flushed = bool(self._kernel32.FlushConsoleInputBuffer(self._input))
+        flushed = not self._input_hidden or bool(self._kernel32.FlushConsoleInputBuffer(self._input))
         restored = self._restore_mode(self._original_input_mode)
         if not (flushed and restored):
             raise OSError("The console could not restore input settings.")
@@ -1170,6 +1193,7 @@ class WindowsTerminalBackend:
         if not self._kernel32.SetConsoleMode(self._input, mode):
             return False
         self._original_input_mode = None
+        self._input_hidden = False
         return True
 
     def read_key(self, timeout: float | None = None) -> str | None:
@@ -1189,7 +1213,8 @@ class WindowsTerminalBackend:
             return self._finish_surrogate(deadline)
         return _CONSOLE_KEYS.get(event, event)
 
-    def write(self, text: str) -> None:
+    def write(self, text: str, *, before_retry: Callable[[], None] | None = None) -> None:
+        """Show text, calling ``before_retry`` each time the console took only part of it."""
         alternate = self._require_alternate()
         encoded = text.encode("utf-16-le", "surrogatepass")
         while encoded:
@@ -1199,6 +1224,8 @@ class WindowsTerminalBackend:
             if not (shown and written.value):
                 raise OSError("The console refused to show the observation.")
             encoded = encoded[2 * written.value :]
+            if encoded and before_retry is not None:
+                before_retry()
 
     def clear_screen(self) -> None:
         alternate = self._require_alternate()

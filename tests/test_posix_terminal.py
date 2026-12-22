@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import os
+import re
 import select
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from typing import Any
 
 import pytest
 
+from parade import terminal as terminal_module
 from parade.errors import HiddenInputRequiredError, InvalidTerminalInputError, ProtectionLostError
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal
 from tests.faulty_termios import FaultyTermios
@@ -22,6 +25,7 @@ ENTRY = "fictional-sentinel-phrase-42"
 FAULTS = ["refused", "ignored", "unreadable", "unconfirmed"]
 ACTIVE_REPORT = b"\x1b[?1049;1$y"
 FLOOD_SIZE = 250_000
+TYPED_AHEAD_SIZE = 1_000_000
 ALTERNATE_SCREEN_LOST = "Alternate screen lost during observation. Session stopped."
 HIDDEN_INPUT_LOST = "Hidden input lost during observation. Session stopped."
 INVALID_INPUT_MESSAGE = "Terminal input is not valid UTF-8. Check your terminal encoding and try again."
@@ -356,6 +360,40 @@ def _read_keys(backend: PosixTerminalBackend, count: int) -> list[str]:
     return [backend.read_key() for _ in range(count)]
 
 
+class TestShellInputAfterARefusal:
+    def test_shell_input_survives_when_hiding_and_its_first_restoration_fail(self, monkeypatch):
+        real_tcsetattr = termios.tcsetattr
+        refusals = 0
+
+        def keep_echo_and_refuse_first_restoration(fd: int, when: int, settings: list[Any]) -> None:
+            nonlocal refusals
+            if not settings[3] & termios.ECHO:
+                settings = [*settings[:3], settings[3] | termios.ECHO, *settings[4:]]
+            elif not refusals:
+                refusals += 1
+                raise termios.error(5, "Input/output error")
+            real_tcsetattr(fd, when, settings)
+
+        with TerminalDevice(VirtualTerminal()) as device:
+            before = termios.tcgetattr(device.fd)
+            backend = _backend(device)
+            device.type("ls\r")
+            waiting = select.select([device.fd], [], [], 2.0)[0]
+            monkeypatch.setattr(termios, "tcsetattr", keep_echo_and_refuse_first_restoration)
+            confirmed = backend.enable_hidden_input()
+            unrestored = termios.tcgetattr(device.fd)
+            backend.restore_input()
+            after = termios.tcgetattr(device.fd)
+            unread = device.read_input(0.2)
+
+        assert waiting
+        assert not confirmed
+        assert refusals == 1
+        assert unrestored != before
+        assert after == before
+        assert unread == b"ls\n"
+
+
 class TestKeyByKeyInput:
     def test_hidden_input_turns_line_buffering_off(self):
         with TerminalDevice(VirtualTerminal()) as device:
@@ -604,6 +642,38 @@ class TestReadKey:
         os.close(input_read)
         assert read == "EOF"
 
+    def test_terminal_that_hangs_up_reads_as_end_of_file(self):
+        controller, device = pty.openpty()
+        os.close(controller)
+
+        read = PosixTerminalBackend(device, device).read_key(timeout=1.0)
+
+        os.close(device)
+        assert read == "EOF"
+
+    def test_key_arriving_just_before_a_hangup_is_read_before_the_end_of_file(self, monkeypatch):
+        real_read = os.read
+        input_read, input_write = os.pipe()
+        empty_reads: list[bytes] = []
+
+        def read_nothing_at_first(fd: int, size: int) -> bytes:
+            if fd == input_read and not empty_reads:
+                empty_reads.append(b"")
+                os.write(input_write, b"x")
+                os.close(input_write)
+                return b""
+            return real_read(fd, size)
+
+        os.write(input_write, b"-")
+        monkeypatch.setattr(os, "read", read_nothing_at_first)
+        monkeypatch.setattr(os, "isatty", lambda fd: True)  # a hung-up terminal may still count as one
+        backend = PosixTerminalBackend(input_read, input_read)
+
+        keys = [backend.read_key(timeout=1.0) for _ in range(3)]
+
+        os.close(input_read)
+        assert keys == ["-", "x", "EOF"]
+
 
 class TestWrite:
     def test_text_appears_on_the_alternate_screen(self):
@@ -616,6 +686,65 @@ class TestWrite:
 
         assert terminal.alternate_screen == 'Observation results\n\nEpoch 2026    "café"\n'
         assert terminal.normal_screen == PROMPT
+
+    def test_screen_lost_during_a_partial_write_stops_before_the_rest(self, monkeypatch):
+        real_write = os.write
+        heading = b"Observation results\n\n"
+        terminal = VirtualTerminal("supported", normal_screen=PROMPT)
+
+        with TerminalDevice(terminal) as device:
+
+            def lose_screen_after_the_heading(fd: int, data: bytes) -> int:
+                if fd != device.fd or not data.startswith(heading):
+                    return real_write(fd, data)
+                written = real_write(fd, heading)
+                deadline = time.monotonic() + 5.0
+                while not terminal.alternate_screen.endswith("results\n\n") and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                terminal.lose_alternate_screen()
+                return written
+
+            monkeypatch.setattr(os, "write", lose_screen_after_the_heading)
+            _end_input_once_shown(device, "Press Enter to exit")
+            with pytest.raises(ProtectionLostError) as raised, ProtectedTerminal(_backend(device)) as protected:
+                protected.show_scrollable_results("Observation results", ['Epoch 2026    "cat"'])
+
+        assert str(raised.value) == ALTERNATE_SCREEN_LOST
+        assert terminal.alternate_screen == "Observation results\n\n"
+        assert terminal.normal_screen == PROMPT
+
+    def test_text_written_in_pieces_arrives_whole(self, monkeypatch):
+        real_write = os.write
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
+            monkeypatch.setattr(os, "write", lambda fd, data: real_write(fd, data[:10] if fd == device.fd else data))
+            protected.write('Epoch 2026    "cat"')
+
+        assert terminal.alternate_screen == 'Epoch 2026    "cat"'
+
+    def test_whole_write_confirms_the_alternate_screen_only_once(self):
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device, ProtectedTerminal(_backend(device)) as protected:
+            protected.write('Epoch 2026    "cat"')
+
+        assert terminal.alternate_screen_requests == [ENTER, QUERY, QUERY, LEAVE]
+
+    def test_terminal_that_accepts_nothing_stops_the_observation(self, monkeypatch):
+        attempts: list[bytes] = []
+
+        def accept_nothing(fd: int, data: bytes) -> int:
+            attempts.append(data)
+            assert len(attempts) < 5
+            return 0
+
+        monkeypatch.setattr(os, "write", accept_nothing)
+
+        with pytest.raises(OSError):
+            PosixTerminalBackend().write("Phase 24")
+
+        assert attempts == [b"Phase 24"]
 
     def test_clearing_erases_the_alternate_screen(self):
         terminal = VirtualTerminal("supported")
@@ -705,6 +834,14 @@ def _turn_on_iflag(fd: int, flag: int) -> None:
     settings = termios.tcgetattr(fd)
     settings[0] |= flag
     termios.tcsetattr(fd, termios.TCSANOW, settings)
+
+
+def _keys_through(backend: PosixTerminalBackend, last: str, *, timeout: float) -> list[str | None]:
+    """The keys up to ``last``, or up to None if a key takes longer than ``timeout`` to arrive."""
+    keys: list[str | None] = []
+    while not keys or keys[-1] not in (last, None):
+        keys.append(backend.read_key(timeout))
+    return keys
 
 
 def _keys_until_end(backend: PosixTerminalBackend) -> list[str]:
@@ -918,46 +1055,60 @@ class TestTypingBeforeHiddenInput:
         assert key is None
 
 
-def _after_empty_read(monkeypatch: pytest.MonkeyPatch, fd: int, arrive: Callable[[], None]) -> list[bytes]:
-    """Flush ``fd`` just before its next read, so it comes back empty, and run ``arrive`` just after it."""
+def _flush_before_reads(
+    monkeypatch: pytest.MonkeyPatch, device: TerminalDevice, arrivals: Sequence[str | bytes]
+) -> list[bytes]:
+    """Flush the terminal just before each of its next reads and type the next of ``arrivals`` just after it.
+
+    Returns a list collecting what those reads return: nothing, unless a read wrongly waits for input.
+    A key typed later then ends it, so the test fails instead of waiting forever.
+    """
     real_read = os.read
-    empty_reads: list[bytes] = []
+    remaining = deque(arrivals)
+    reads: list[bytes] = []
 
     def read(source: int, size: int) -> bytes:
-        if source != fd or empty_reads:
+        if source != device.fd or not remaining:
             return real_read(source, size)
-        termios.tcflush(fd, termios.TCIFLUSH)
-        chunk = real_read(source, size)
-        empty_reads.append(chunk)
-        arrive()
-        assert select.select([fd], [], [], 2.0)[0]
-        return chunk
+        termios.tcflush(device.fd, termios.TCIFLUSH)
+        wake_up = threading.Timer(1.0, device.type, args=("z",))
+        wake_up.start()
+        try:
+            reads.append(real_read(source, size))
+        finally:
+            wake_up.cancel()
+        device.type(remaining.popleft())
+        assert select.select([device.fd], [], [], 2.0)[0]
+        return reads[-1]
 
     monkeypatch.setattr(os, "read", read)
-    return empty_reads
+    return reads
 
 
 class TestInputArrivingAfterAnEmptyRead:
-    @pytest.mark.parametrize("fresh", ["j", "y"])
-    def test_fresh_key_is_not_mistaken_for_the_end_of_input(self, monkeypatch, fresh):
+    @pytest.mark.parametrize("arrivals", [["j"], ["y"], ["j", "y"]], ids=["j", "y", "after-two-flushes"])
+    def test_fresh_key_is_not_mistaken_for_the_end_of_input(self, monkeypatch, arrivals):
         with TerminalDevice(VirtualTerminal()) as device:
             backend = _hidden_backend(device)
-            empty_reads = _after_empty_read(monkeypatch, device.fd, lambda: device.type(fresh))
+            reads = _flush_before_reads(monkeypatch, device, arrivals)
             device.type("x")
             key = backend.read_key(timeout=1.0)
 
-        assert empty_reads == [b""]
-        assert key == fresh
+        assert reads == [b""] * len(arrivals)
+        assert key == arrivals[-1]
 
-    def test_fresh_report_is_not_mistaken_for_a_hangup(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "arrivals", [[ACTIVE_REPORT], ["j", ACTIVE_REPORT]], ids=["after-one-flush", "after-two-flushes"]
+    )
+    def test_fresh_report_is_not_mistaken_for_a_hangup(self, monkeypatch, arrivals):
         with TerminalDevice(VirtualTerminal("supported")) as device:
             backend = _protected_backend(device)
             device.terminal.alt_screen_mode = "silent"
-            empty_reads = _after_empty_read(monkeypatch, device.fd, lambda: device.type(ACTIVE_REPORT))
+            reads = _flush_before_reads(monkeypatch, device, arrivals)
             device.type("x")
             confirmed = backend.confirm_alternate_screen()
 
-        assert empty_reads == [b""]
+        assert reads == [b""] * len(arrivals)
         assert confirmed
 
 
@@ -987,6 +1138,18 @@ class _Flood:
         while self.typed < FLOOD_SIZE and not self._stop.is_set():
             self._device.type(b"1" * 1000)
             self.typed += 1000
+
+
+class _CountingPattern:
+    """A pattern that counts the bytes it is asked to search, since a fast search hides repeated ones from a clock."""
+
+    def __init__(self, pattern: re.Pattern[bytes]) -> None:
+        self._pattern = pattern
+        self.searched = 0
+
+    def search(self, received: bytearray, start: int = 0) -> re.Match[bytes] | None:
+        self.searched += len(received) - start
+        return self._pattern.search(received, start)
 
 
 class TestOversizedEscapeSequence:
@@ -1039,26 +1202,35 @@ class TestOversizedEscapeSequence:
         assert elapsed < 1.0
         assert typed < FLOOD_SIZE
 
-    def test_sequence_typed_ahead_of_a_report_is_read_in_linear_time(self):
+    @pytest.mark.parametrize(
+        ("typed", "expected"),
+        [
+            pytest.param(b"\x1b[" + b"1" * TYPED_AHEAD_SIZE + b"~x", ["UNKNOWN", "x"], id="early-escape"),
+            pytest.param(b"1" * TYPED_AHEAD_SIZE + b"x", ["1"] * TYPED_AHEAD_SIZE + ["x"], id="no-escape"),
+        ],
+    )
+    def test_typing_ahead_of_a_report_is_read_in_linear_time(self, monkeypatch, typed, expected):
+        pattern = _CountingPattern(terminal_module._ALTERNATE_SCREEN_REPORT)
+        monkeypatch.setattr(terminal_module, "_ALTERNATE_SCREEN_REPORT", pattern)
         controller, device = pty.openpty()
-        flood = b"\x1b[" + b"1" * 3 * FLOOD_SIZE + b"~x"
-        responder = threading.Thread(target=_answer_queries, args=(controller, [ACTIVE_REPORT, flood + ACTIVE_REPORT]))
+        responder = threading.Thread(target=_answer_queries, args=(controller, [ACTIVE_REPORT, typed + ACTIVE_REPORT]))
         responder.start()
-        backend = PosixTerminalBackend(device, device, reply_timeout=5.0)
+        backend = PosixTerminalBackend(device, device, reply_timeout=30.0)
         assert backend.enter_alternate_screen()
         assert backend.enable_hidden_input()
-        confirmed = backend.confirm_alternate_screen()
 
         started = time.monotonic()
-        keys = _read_keys(backend, 2)
+        confirmed = backend.confirm_alternate_screen()
+        keys = _keys_through(backend, "x", timeout=10.0)
         elapsed = time.monotonic() - started
 
         responder.join()
         os.close(device)
         os.close(controller)
         assert confirmed
-        assert keys == ["UNKNOWN", "x"]
-        assert elapsed < 2.0
+        assert keys == expected
+        assert pattern.searched < 10 * len(typed)
+        assert elapsed < 5.0
 
 
 class TestHiddenInputDuringTheObservation:
