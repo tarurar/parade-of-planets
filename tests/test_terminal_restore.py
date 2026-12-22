@@ -30,7 +30,7 @@ import pytest
 from parade import observatory
 from parade.cli import _TerminationGuard, main
 from parade.terminal import PosixTerminalBackend, ProtectedTerminal, WindowsTerminalBackend
-from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FakeKernel32
+from tests.fake_kernel32 import DEFAULT_INPUT_MODE, FakeKernel32, key_event
 from tests.fake_terminal import FakeTerminalBackend, keystrokes
 from tests.test_cli import EPOCH_REMINDER
 from tests.test_observatory import CAFE_UNDER_STARS, CAFE_UNDER_STARS_2026
@@ -44,6 +44,7 @@ if sys.platform != "win32":
         TerminalSession,
         VirtualTerminal,
         assert_protected_requests,
+        fcntl,
         pty,
         termios,
     )
@@ -906,6 +907,53 @@ class TestCtrlCWhileTheGuardIsLeft:
         assert termination_requests == []
 
 
+def _refuse_flags() -> None:
+    raise OSError(5, "Input/output error")
+
+
+@posix_only
+@pytest.mark.usefixtures("termination_requests")
+class TestReadThatCannotMakeTheTerminalBlockAgain:
+    @pytest.mark.parametrize(
+        ("disturb", "disturbances", "status", "diagnostic"),
+        [
+            pytest.param(lambda: signal.raise_signal(signal.SIGINT), 1, 130, OBSERVATION_CANCELLED, id="ctrl-c"),
+            pytest.param(_refuse_flags, 1, 1, UNEXPECTED_FAILURE, id="refused-once"),
+            pytest.param(_refuse_flags, 2, 1, UNEXPECTED_FAILURE, id="refused-during-cleanup-too"),
+        ],
+    )
+    def test_terminal_blocks_again_after_the_session(
+        self, capsys, monkeypatch, disturb, disturbances, status, diagnostic
+    ):
+        real_fcntl = fcntl.fcntl
+        disturbed = 0
+        terminal = VirtualTerminal("supported")
+
+        def disturb_before_blocking_again(fd: int, command: int, flags: int = 0) -> int:
+            nonlocal disturbed
+            restoring = command == fcntl.F_SETFL and not flags & os.O_NONBLOCK
+            if restoring and disturbed < disturbances and terminal.alternate_screen.endswith("Orbital model: "):
+                disturbed += 1
+                disturb()
+            return real_fcntl(fd, command, flags)
+
+        with TerminalDevice(terminal) as device:
+            duplicate = os.dup(device.fd)
+            before = real_fcntl(device.fd, fcntl.F_GETFL)
+            monkeypatch.setattr(fcntl, "fcntl", disturb_before_blocking_again)
+            device.type_when_shown("Orbital model: ", "0")
+            ended = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            after = [real_fcntl(fd, fcntl.F_GETFL) for fd in (device.fd, duplicate)]
+            os.close(duplicate)
+
+        assert disturbed == disturbances
+        assert ended == status
+        assert capsys.readouterr().err == diagnostic
+        assert not before & os.O_NONBLOCK
+        assert after == [before, before]
+        assert not terminal.on_alternate_screen
+
+
 def _input_error() -> None:
     raise termios.error(5, "Input/output error")
 
@@ -1038,6 +1086,38 @@ class TestTypingLeftUnreadAtAPosixTerminal:
         assert lflag & termios.ECHO
         assert lflag & termios.ICANON
 
+    @pytest.mark.usefixtures("epoch_calculations")
+    @pytest.mark.parametrize(("ending", "status"), [("\r", 1), ("\x04", 130)], ids=["completed", "cancelled"])
+    def test_typing_between_separate_restoration_steps_never_reaches_the_next_program(
+        self, monkeypatch, ending, status
+    ):
+        real_tcsetattr = termios.tcsetattr
+        typed_after: list[int] = []
+        terminal = VirtualTerminal("supported")
+
+        with TerminalDevice(terminal) as device:
+
+            def refuse_flushing_restoration_and_type_after_the_other(fd: int, when: int, settings: list[Any]) -> None:
+                if when == termios.TCSAFLUSH and settings[3] & termios.ECHO:
+                    _input_error()
+                real_tcsetattr(fd, when, settings)
+                if when == termios.TCSANOW and settings[3] & termios.ECHO:
+                    typed_after.append(when)
+                    device.type(f"{TYPEAHEAD}\r")
+                    assert select.select([device.fd], [], [], 2.0)[0]
+
+            monkeypatch.setattr(termios, "tcsetattr", refuse_flushing_restoration_and_type_after_the_other)
+            device.type_when_shown("Orbital model: ", f"{INTERPRET_TYPED}{ending}")
+            ended = main(["interpret"], terminal=lambda: PosixTerminalBackend(device.fd, device.fd))
+            unread = device.read_input(0.2)
+            lflag = termios.tcgetattr(device.fd)[3]
+
+        assert ended == status
+        assert typed_after == [termios.TCSANOW]
+        assert unread == b""
+        assert lflag & termios.ECHO
+        assert lflag & termios.ICANON
+
     def test_typing_after_ctrl_d_never_reaches_the_next_program(self, capsys):
         typed = f"02\r2026\r3\r{CONSTANT[:8]}\x04{CONSTANT[8:]}\r9\r{TYPEAHEAD}\r"
 
@@ -1095,7 +1175,33 @@ class TestTypingLeftUnreadAtAPosixTerminal:
         assert terminal.normal_screen == ""
 
 
+class _TypesWhileRestored(FakeKernel32):
+    """A console whose observer types just before and just after the original input mode returns."""
+
+    def SetConsoleMode(self, handle: int, mode: int) -> int:
+        if mode != DEFAULT_INPUT_MODE:
+            return super().SetConsoleMode(handle, mode)
+        self._type_ahead()
+        changed = super().SetConsoleMode(handle, mode)
+        self._type_ahead()
+        return changed
+
+    def _type_ahead(self) -> None:
+        self._events.extend(key_event(character) for character in TYPEAHEAD)
+
+
 class TestTypingLeftUnreadAtAWindowsConsole:
+    @pytest.mark.usefixtures("epoch_calculations")
+    @pytest.mark.parametrize(("ending", "status"), [("\r", 0), ("\x04", 130)], ids=["completed", "cancelled"])
+    def test_typing_while_the_mode_is_restored_never_reaches_the_next_program(self, ending, status):
+        console = _TypesWhileRestored(typed=f"{INTERPRET_TYPED}{ending}")
+
+        ended = main(["interpret"], terminal=lambda: WindowsTerminalBackend(console))
+
+        assert ended == status
+        assert console.unread == ""
+        assert console.input_mode == DEFAULT_INPUT_MODE
+
     def test_typing_ahead_of_a_failed_calculation_never_reaches_the_next_program(self, capsys, monkeypatch):
         monkeypatch.setattr(observatory, "derive_epoch_key", _fail)
         console = FakeKernel32(typed=f"{INTERPRET_TYPED}{TYPEAHEAD}\r")
