@@ -327,3 +327,12 @@ All dev tooling is unified under `mise run`:
 | `mise run print -- --start 2026 --years 6` | Generate printable PDF calendars |
 
 Run `mise tasks` to see the full list.
+
+### CI notes
+
+The release compatibility workflow (`.github/workflows/release-check.yml`)
+currently runs its macOS job on `macos-15-intel` rather than `macos-latest`
+(`arm64`) to avoid GitHub-hosted macOS `arm64` runner queue timeouts.
+GitHub plans to deprecate macOS 15 Intel runners in August 2027 and retire
+them in November 2027; switch that matrix entry back to a current Apple
+Silicon runner (such as `macos-latest`) before then.
