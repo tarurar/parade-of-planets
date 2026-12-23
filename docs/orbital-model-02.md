@@ -92,3 +92,18 @@ available day is January 24 and represents `c`, and the last represents
 | February 2000 | `7,28` |
 | February 2028 | `12,13` |
 | December 9999 | `6,19,23,24` |
+
+## Reproducing the reference observations
+
+From the repository root, run `node tests/reference_model02.mjs` with
+Node.js 24.7 or later and 2 GiB of free working memory. This optional
+[independent calculation](../tests/reference_model02.mjs) uses
+[Node's built-in functions](https://nodejs.org/api/crypto.html#cryptoargon2syncalgorithm-parameters)
+and only the fictional entries above. It checks the calendar dates,
+January positions and incomplete chart, then compares both charting and
+reading against the recorded examples. It exits with an error on a
+mismatch.
+
+Run `python -m tests.release_gate` separately to check the Python
+observatory against the same examples. Keep the published observations
+fixed if either check fails.
