@@ -5,13 +5,15 @@ import { argon2Sync, createHash, createHmac } from "node:crypto";
 
 const twoDigits = (n) => String(n).padStart(2, "0");
 const year = (epoch) => String(epoch).padStart(4, "0");
+const cycleText = (epoch, cycle) => `${year(epoch)}/${twoDigits(cycle)}`;
+const constant = Buffer.from("cafe\u0301 under stars".normalize("NFC"), "utf8");
 
 function calendarPhases(epoch, cycle) {
   // Day zero of the next month. setUTCFullYear preserves years below 100.
   const end = new Date(0);
   end.setUTCFullYear(epoch, cycle, 0);
   const days = Array.from({ length: end.getUTCDate() }, (_, i) => i + 1);
-  const month = `${year(epoch)}/${twoDigits(cycle)}`;
+  const month = cycleText(epoch, cycle);
   const ranked = days.map((day) => ({
     day,
     value: createHash("sha256").update(`parade/02/phase/${month}/${twoDigits(day)}`, "ascii").digest(),
@@ -37,7 +39,7 @@ function epochKey(epoch) {
 
 function pairCycle(epoch, cycle, key) {
   const { available } = calendarPhases(epoch, cycle);
-  const month = `${year(epoch)}/${twoDigits(cycle)}`;
+  const month = cycleText(epoch, cycle);
   const bodies = [..."abcdefghijklmnopqrstuvwxyz "].map((body, index) => ({
     body,
     index,
@@ -69,25 +71,26 @@ for (const [epoch, cycle, silent] of [
   assert.deepEqual(phases.silent, silent, `Silent phases in ${epoch}/${cycle}`);
 }
 
-const constant = Buffer.from("cafe\u0301 under stars".normalize("NFC"), "utf8");
-assert.deepEqual(constant, Buffer.from("636166c3a920756e646572207374617273", "hex"));
-
-for (const [epoch, constellation, recorded] of [
-  [2026, "cat", [24, 9, 9]],
-  [2027, "cat", [16, 25, 4]],
-  [2028, "a b", [30, 20, 20]],
-  [2029, " abcdefghij ", [4, 24, 18, 27, 8, 7, 24, 31, 12, 16, 10, 21]],
-]) {
+function checkObservation(epoch, constellation, recorded) {
   const key = epochKey(epoch);
   const cycles = recorded.map((_, i) => pairCycle(epoch, i + 1, key));
   const chart = [...constellation].map((body, i) => cycles[i].get(body));
 
   assert.deepEqual(chart, recorded, `Chart for ${epoch}`);
   assert.equal(readChart(cycles, recorded), constellation, `Reading for ${epoch}`);
-  if (epoch === 2026) {
-    const january = [...cycles[0]];
-    assert.deepEqual([january[0], january[19], january[26]], [[" ", 1], ["c", 24], ["u", 31]]);
-    assert.equal(readChart(cycles, [24, "?", 9]), "c?t");
-  }
   console.log(`${epoch} "${constellation}" and ${recorded.join(",")} agree in both directions.`);
+  return cycles;
 }
+
+assert.deepEqual(constant, Buffer.from("636166c3a920756e646572207374617273", "hex"));
+
+const cycles2026 = checkObservation(2026, "cat", [24, 9, 9]);
+checkObservation(2027, "cat", [16, 25, 4]);
+checkObservation(2028, "a b", [30, 20, 20]);
+checkObservation(2029, " abcdefghij ", [4, 24, 18, 27, 8, 7, 24, 31, 12, 16, 10, 21]);
+
+const january = [...cycles2026[0]];
+assert.deepEqual([january[0], january[19], january[26]], [[" ", 1], ["c", 24], ["u", 31]]);
+
+assert.equal(readChart(cycles2026, [24, "?", 9]), "c?t");
+console.log("Silent phases, January 2026 positions and incomplete chart agree.");
