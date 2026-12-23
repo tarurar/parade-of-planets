@@ -356,7 +356,8 @@ def _answer_queries(controller: int, replies: list[bytes | None]) -> None:
         if reply is None:
             os.close(controller)
             return
-        os.write(controller, reply)
+        while reply:
+            reply = reply[os.write(controller, reply) :]
 
 
 def _answer_in_pieces(controller: int, pieces: list[bytes]) -> None:
@@ -1982,33 +1983,49 @@ class TestOversizedEscapeSequence:
         assert typed < FLOOD_SIZE
 
     @pytest.mark.parametrize(
-        ("typed", "expected"),
+        ("prefix", "suffix", "expected_for"),
         [
-            pytest.param(b"\x1b[" + b"1" * TYPED_AHEAD_SIZE + b"~x", ["UNKNOWN", "x"], id="early-escape"),
-            pytest.param(b"1" * TYPED_AHEAD_SIZE + b"x", ["1"] * TYPED_AHEAD_SIZE + ["x"], id="no-escape"),
+            pytest.param(b"\x1b[", b"~x", lambda _size: ["UNKNOWN", "x"], id="early-escape"),
+            pytest.param(b"", b"x", lambda size: ["1"] * size + ["x"], id="no-escape"),
         ],
     )
-    def test_typing_ahead_of_a_report_is_read_in_linear_time(self, typed, expected):
+    def test_typing_ahead_of_a_report_is_read_in_linear_time(self, prefix, suffix, expected_for):
+        small = TYPED_AHEAD_SIZE // 10
+        small_typed = prefix + b"1" * small + suffix
+        large_typed = prefix + b"1" * TYPED_AHEAD_SIZE + suffix
         controller, device = pty.openpty()
         responder = threading.Thread(
-            target=_answer_queries, args=(controller, [ACTIVE_REPORT, typed + ACTIVE_REPORT]), daemon=True
+            target=_answer_queries,
+            args=(controller, [ACTIVE_REPORT, small_typed + ACTIVE_REPORT, large_typed + ACTIVE_REPORT]),
+            daemon=True,
         )
         try:
             responder.start()
-            backend = PosixTerminalBackend(device, device, reply_timeout=1.0)
+            backend = PosixTerminalBackend(device, device, reply_timeout=15.0)
             assert backend.enter_alternate_screen()
             assert backend.enable_hidden_input()
 
-            confirmed = backend.confirm_alternate_screen()
-            keys = _keys_through(backend, "x", timeout=30.0) if confirmed else []
+            started = time.monotonic()
+            small_confirmed = backend.confirm_alternate_screen()
+            small_elapsed = time.monotonic() - started
+            small_keys = _keys_through(backend, "x", timeout=30.0) if small_confirmed else []
+
+            started = time.monotonic()
+            large_confirmed = backend.confirm_alternate_screen()
+            large_elapsed = time.monotonic() - started
+            large_keys = _keys_through(backend, "x", timeout=60.0) if large_confirmed else []
         finally:
             termios.tcflush(device, termios.TCIFLUSH)
             os.close(device)  # ends a responder still waiting to read or write
             responder.join(timeout=2.0)
             os.close(controller)
 
-        assert confirmed
-        assert keys == expected
+        assert small_confirmed
+        assert small_keys == expected_for(small)
+        assert large_confirmed
+        assert large_keys == expected_for(TYPED_AHEAD_SIZE)
+        # Ten times as much typing takes ~10x as long in O(N), versus ~100x in O(N^2).
+        assert large_elapsed < max(small_elapsed * 40, 2.0)
 
 
 class TestHiddenInputDuringTheObservation:

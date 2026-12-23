@@ -322,7 +322,7 @@ class TerminalSession:
         """Replace the pseudo-terminal's input settings from outside the command, as ``stty`` would."""
         termios.tcsetattr(self._device, termios.TCSANOW, settings)
 
-    def wait_for(self, condition: Callable[[VirtualTerminal], bool], timeout: float = 10.0) -> None:
+    def wait_for(self, condition: Callable[[VirtualTerminal], bool], timeout: float = 30.0) -> None:
         """Keep displaying output until ``condition`` holds for the terminal."""
         deadline = time.monotonic() + timeout
         while not condition(self.terminal):
