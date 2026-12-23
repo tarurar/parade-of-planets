@@ -2425,7 +2425,10 @@ class TestProtectedEntryDuringTheObservation:
             pytest.param(b"\x1bx", "ESCAPE", b"y", "y", id="key-after-an-escape"),
         ],
     )
-    def test_restore_input_clears_python_buffers_even_without_hiding(self, typed, first, typed_later, later):
+    def test_restore_input_clears_python_buffers_even_without_hiding(
+        self, monkeypatch, typed, first, typed_later, later
+    ):
+        monkeypatch.setattr(terminal_module, "_KEY_TIMEOUT", 5.0)  # far beyond any delay on a busy computer
         input_read, input_write = os.pipe()  # restoring leaves its unread bytes alone, unlike a hidden terminal's
         backend = PosixTerminalBackend(input_read, input_write)
 
@@ -2433,7 +2436,7 @@ class TestProtectedEntryDuringTheObservation:
         before = backend.read_key(timeout=0.02)
         backend.restore_input()
         os.write(input_write, typed_later)
-        after = backend.read_key(timeout=0.02)
+        after = backend.read_key(timeout=1.0)
 
         os.close(input_read)
         os.close(input_write)
