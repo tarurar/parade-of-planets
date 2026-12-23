@@ -38,11 +38,12 @@ or a space for a void, takes one cycle starting in January.
 The observation commands take no arguments. Each one switches to the
 terminal's alternate screen, confirms that it is active, confirms hidden
 input separately and only then asks for its entries. The orbital model,
-epoch, cycle and marked phases are typed visibly. The gravitational
-constant, a celestial body and a constellation are typed hidden and never
-appear on screen. Results appear only on the alternate screen; press Enter
-to dismiss them and return to the previous screen. The observatory keeps
-no history between runs.
+epoch, cycle and marked phases are typed visibly. The terminal hides the
+gravitational constant, celestial bodies and constellations as you type.
+The observatory never displays the constant. A requested reading shows
+the recovered bodies only on the alternate screen. Press Enter to dismiss
+the results and return to the previous screen. The observatory keeps no
+history between runs.
 
 If either protection cannot be confirmed, the command stops before asking
 for anything:
@@ -68,6 +69,27 @@ The examples below use the fictional gravitational constant
 or a constellation on the command line, in an environment variable or
 through redirected input: the observatory accepts them only at the
 protected terminal.
+
+### What stays visible
+
+- **On paper**, the number of marks reveals the length of the
+  constellation, including voids. If you reuse an epoch with the same
+  gravitational constant, matching marks in the same month reveal
+  matching bodies. Choose a different epoch for each new constellation.
+- **When reading**, every available phase gives a body with any accepted
+  gravitational constant. The observatory cannot confirm the original
+  phrase or tell whether someone changed a mark to another available day.
+  A recognizable reading may still suggest which phrase was used.
+  Everyone using the same model and epoch shares the same starting value
+  (salt), so someone testing a guess can reuse that calculation across
+  those charts. Choose a hard-to-guess phrase even if it passes the
+  [creation checks](#gravitational-constant).
+- **At the terminal**, the alternate screen reduces what remains in
+  ordinary scrollback. A screen recording can still capture visible
+  results. Use a computer you trust. The observatory saves no session
+  history, but it cannot guarantee that every copy of a phrase or
+  reading is erased from [Python memory](https://docs.python.org/3/reference/datamodel.html#objects-values-and-types)
+  when the session ends.
 
 ### Chart a constellation
 
@@ -267,7 +289,11 @@ observe_phase("c", 2026, 1, "café under stars")  # 24
 interpret_phase(9, 2026, 3, "café under stars")  # "t"
 ```
 
-Each call performs the 2 GiB epoch calculation once.
+Each call performs the 2 GiB epoch calculation at most once. Invalid
+entries and charts containing only unknown phases need no calculation.
+The library applies the Unicode rules to every gravitational constant.
+The creation checks and confirmation prompts belong to the terminal
+commands.
 
 ## Gravitational constant
 
