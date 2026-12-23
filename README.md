@@ -10,7 +10,10 @@
 
 ## Requirements
 
-Python 3.12+
+- Python 3.12+
+- 2 GiB of free memory for the orbital model 02 epoch calculation
+- For observations: a terminal on Linux, macOS or Windows that supports
+  the alternate screen and hidden input
 
 ## Installation
 
@@ -26,65 +29,213 @@ python -m parade
 
 ## Usage
 
-### Observe a celestial body's phase
+A cycle is a month, a phase is a day and an epoch is a Gregorian year.
+Each celestial body of a constellation, a lowercase letter from `a` to `z`
+or a space for a void, takes one cycle starting in January.
 
-Calculate which day (phase) a celestial body reaches during a given epoch and cycle:
+### Protected terminal sessions
 
-```bash
-parade observe --body a --epoch 2026 --cycle 3 --constant "my-gravitational-constant"
-# Phase: 22
+The observation commands take no arguments. Each one switches to the
+terminal's alternate screen, confirms that it is active, confirms hidden
+input separately and only then asks for its entries. The orbital model,
+epoch, cycle and marked phases are typed visibly. The gravitational
+constant, a celestial body and a constellation are typed hidden and never
+appear on screen. Results appear only on the alternate screen; press Enter
+to dismiss them and return to the previous screen. The observatory keeps
+no history between runs.
+
+If either protection cannot be confirmed, the command stops before asking
+for anything:
+
+```text
+Alternate screen required. Run this command in a terminal that supports it.
+Hidden input required. Run this command in a terminal that can hide input.
 ```
+
+The command checks both protections again before showing anything and
+after each key. If either has stopped working, for example after
+`stty echo` in another shell or a terminal reset, it accepts nothing
+more, restores the previous screen without repeating any entry or result
+and exits with one of these messages:
+
+```text
+Alternate screen lost during observation. Session stopped.
+Hidden input lost during observation. Session stopped.
+```
+
+The examples below use the fictional gravitational constant
+`café under stars`. Never pass a gravitational constant, a celestial body
+or a constellation on the command line, in an environment variable or
+through redirected input: the observatory accepts them only at the
+protected terminal.
 
 ### Chart a constellation
 
-Calculate phase alignments for an entire constellation across cycles of an epoch:
-
 ```bash
-parade chart --constellation "hello" --epoch 2026 --constant "my-gravitational-constant"
-# Ephemeris for epoch 2026:
-#   Cycle  1 (  January):  phase 17
-#   Cycle  2 ( February):  phase 5
-#   Cycle  3 (    March):  phase 22
-#   Cycle  4 (    April):  phase 11
-#   Cycle  5 (      May):  phase 3
+parade chart
 ```
 
-### Visual ephemeris
+Enter the orbital model printed on the ephemeris, the starting epoch,
+the gravitational constant, its confirmation and one constellation per
+consecutive epoch without specifying a count in advance. After each
+epoch's list, optionally reenter the dates copied onto paper to check
+your transcription, or press Enter on an empty line to skip. Typing
+`02`, `2026`, `café under stars` twice, `cat` for 2026 with a copy check
+of `24,9,10` corrected to `24,9,9`, `cat` for 2027 with the copy check
+skipped, and an empty line at 2028 leaves this on the alternate screen,
+with the constant, confirmation and constellations hidden:
 
-Display full calendar grids with marked phases:
-
-```bash
-parade chart --constellation "hi" --epoch 2026 --constant "my-gravitational-constant" --ephemeris
+```text
+Use a different epoch for each new constellation observed with the same gravitational constant.
+Orbital model: 02
+Epoch: 2026
+Gravitational constant:
+Confirm gravitational constant:
+Constellation for epoch 2026:
+Epoch 2026    Orbital model 02
+January     24
+February     9
+March        9
+Copy check (enter copied phases, or press Enter to skip): 24,9,10
+Mismatch in March: expected 9, entered 10.
+Copy check (enter copied phases, or press Enter to skip): 24,9,9
+Copy check passed.
+Constellation for epoch 2027:
+Epoch 2027    Orbital model 02
+January     16
+February    25
+March        4
+Copy check (enter copied phases, or press Enter to skip):
+Constellation for epoch 2028:
 ```
 
-Use `--no-color` for terminals without ANSI support.
+`observe` and `chart` show the reminder on the first line once, at the
+start of the session, and need no reply to it. The observatory keeps no
+record of earlier epochs, so it cannot tell whether an epoch was used
+before. `interpret` and `read` never show it.
 
-### Interpret a phase observation
+Each accepted constellation displays that epoch's phases directly on the
+active alternate screen and offers the optional copy check before
+advancing one year, starting the next chart in January. Unused cycles
+remain unlisted and no calendar grid is shown in the terminal. For a
+copy-check mismatch, the observatory identifies each differing cycle
+with both the expected day and the entered day so you can correct the
+paper chart and reenter it or press Enter to skip; no comparison data is
+kept after advancing or ending the session, and the check is not proof
+about a later reading. An invalid constellation retries the same epoch
+without repeating the reminder or losing earlier charts. Press Enter on
+an empty constellation line to stop without consuming that epoch, or
+finish at epoch `9999`, which waits for `Press Enter to exit` without
+wrapping.
 
-Determine which celestial body corresponds to an observed phase:
-
-```bash
-parade interpret --phase 22 --epoch 2026 --cycle 3 --constant "my-gravitational-constant"
-# Celestial body: a
-```
-
-### Read a constellation chart
-
-Recover the original constellation from a sequence of phase observations:
-
-```bash
-parade read --phases 17,5,22,11,3 --epoch 2026 --constant "my-gravitational-constant"
-# Constellation: hello
-```
-
-### JSON output
-
-All commands support `--format json`:
+### Read a chart
 
 ```bash
-parade chart --constellation "hello" --epoch 2026 --constant "my-gravitational-constant" --format json
-# {"chart": [{"cycle": 1, "phase": 17}, {"cycle": 2, "phase": 5}, ...]}
+parade read
 ```
+
+Enter `02`, `2026`, the hidden gravitational constant and the marked
+phases from January onward, `24,9,9`, without month numbers or leading
+zeroes. Press Enter on the empty line to open the results:
+
+```text
+Orbital model: 02
+Epoch: 2026
+Gravitational constant:
+Phases for epoch 2026: 24,9,9
+Phases for epoch 2027:
+```
+
+```text
+Observation results
+
+Epoch 2026    "cat"
+
+Press Enter to exit
+```
+
+Press Enter again to dismiss the results and restore the previous
+screen. With the same constant in epoch `2027`, entering `16,25,4` also
+reads `"cat"`. Quotation marks show where the constellation starts and
+ends, so leading and trailing voids stay visible.
+
+#### Walkthrough: damaged and missing marks
+
+Run `parade read` (or `python -m parade read`) and enter orbital model
+`02`, epoch `2026` and the hidden fictional gravitational constant
+`café under stars`. All private entries stay inside the protected
+terminal prompts — never pass them on the command line, in an
+environment variable or through redirected input.
+
+1. At `Phases for epoch 2026: `, enter `24,?,9`. The `?` holds the
+   unreadable February mark so March stays aligned in the third cycle.
+2. At `Phases for epoch 2027: `, enter `16,31`. The observatory flags
+   February, creates no extra epoch, keeps the 2026 reading and prompts
+   again at `2027`.
+3. At that same `Phases for epoch 2027: ` prompt, enter `-` on a line
+   of its own to reserve the entire missing chart without guessing its
+   length.
+4. At `Phases for epoch 2028: `, enter `30,20,20`. February 20 is a
+   void in the leap year 2028.
+5. At `Phases for epoch 2029: `, press Enter on an empty line to end
+   input and open **Observation results**.
+
+```text
+Orbital model: 02
+Epoch: 2026
+Gravitational constant:
+Phases for epoch 2026: 24,?,9
+Phases for epoch 2027: 16,31
+Cycle 2 (February) has no such day. Check the date on the ephemeris.
+Phases for epoch 2027: -
+Phases for epoch 2028: 30,20,20
+Phases for epoch 2029:
+```
+
+```text
+Observation results
+
+Epoch 2026    "c?t"
+Epoch 2027    [missing]
+Epoch 2028    "a b"
+
+Press Enter to exit
+```
+
+A `?` reserves one unreadable cycle inside a chart and stays inside the
+quotes. A lone `-` reserves an entire missing chart and appears as
+`[missing]` without quotes. A space inside quotes is a void, and an
+empty line ends the series without adding an epoch. Retrying an invalid
+line keeps all earlier readings and advances only once after an accepted
+entry.
+
+If a series has more rows than fit on one screen, scroll inside the
+alternate screen with `Up`, `Down`, `j`, `k`, `Page Up`, `Page Down`,
+`Space`, `Home` or `End`. Press Enter separately to dismiss
+**Observation results** and restore the previous screen without leaving
+the readings in normal scrollback.
+
+### Observe one celestial body
+
+```bash
+parade observe
+```
+
+Enter the orbital model, epoch, cycle, hidden gravitational constant, its
+hidden confirmation and the hidden celestial body. For cycle `1` and the
+body `c` in 2026 the result is `Epoch 2026    Cycle 1    Phase 24`. The
+body itself is never shown.
+
+### Interpret one phase
+
+```bash
+parade interpret
+```
+
+Enter the orbital model, epoch, cycle, hidden gravitational constant and
+the marked phase. Cycle `3`, phase `9` in 2026 gives
+`Epoch 2026    Cycle 3    Phase 9    "t"`, even when the January and
+February marks are missing.
 
 ### Print calendars
 
@@ -106,27 +257,41 @@ Each page contains 2 years in a 4x3 month grid layout, optimized for A4 portrait
 ## Library API
 
 ```python
-from parade import observe_phase, interpret_phase, chart_constellation, read_constellation_chart
+from parade import chart_constellation, interpret_phase, observe_phase, read_constellation_chart
 
-# Single body
-day = observe_phase("a", 2026, 3, "my-gravitational-constant")
-body = interpret_phase(day, 2026, 3, "my-gravitational-constant")
-
-# Full constellation
-chart = chart_constellation("hello", 2026, "my-gravitational-constant")
-word = read_constellation_chart([p for _, p in chart], 2026, "my-gravitational-constant")
+# Fictional reference observation under orbital model 02.
+chart_constellation("cat", 2026, "café under stars")  # [(1, 24), (2, 9), (3, 9)]
+chart_constellation("cat", 2027, "café under stars")  # [(1, 16), (2, 25), (3, 4)]
+read_constellation_chart([24, 9, 9], 2026, "café under stars")  # "cat"
+observe_phase("c", 2026, 1, "café under stars")  # 24
+interpret_phase(9, 2026, 3, "café under stars")  # "t"
 ```
 
-## Gravitational constant format
+Each call performs the 2 GiB epoch calculation once.
 
-The gravitational constant (secret) accepts two formats:
+## Gravitational constant
 
-- **Passphrase**: any string (e.g. `"my secret phrase"`)
-- **Hex key**: exactly 64 hex characters representing a 256-bit key
-
-Auto-detection: if the input matches `^[0-9a-fA-F]{64}$`, it is treated as a hex key; otherwise as a UTF-8 passphrase.
-
-A warning is emitted for constants shorter than 16 characters (passphrase) or 128 bits (hex).
+- Every entry is text in any language. Even exactly 64 hexadecimal
+  characters are read as ordinary text.
+- The entry is normalized to Unicode NFC, so composed and decomposed
+  accents agree. Case, punctuation and every space, including leading and
+  trailing ones, remain significant.
+- A character the observatory's Unicode version does not know stops the
+  observation without showing the character or the phrase. Update the
+  observatory and keep the orbital model printed on the chart.
+- `observe` and `chart` need at least 16 characters after NFC, with no
+  required capitals, digits or punctuation, and ask for the constant again
+  to confirm it. If the two entries differ, both are asked for again.
+- `observe` and `chart` also decline a phrase made only of whitespace, one
+  character repeated throughout, a short sequence repeated throughout
+  (such as `abcabcabcabcabcabc`) or an exact match on the bundled offline
+  list of common weak choices, and ask again without showing the entry.
+  Longer phrases that merely contain a listed word or phrase remain
+  accepted, spaces in any other phrase stay significant, and a
+  constellation may still consist entirely of voids.
+- `interpret` and `read` ask once, with no minimum length, repetition
+  check, common-phrase check or confirmation, so an existing chart stays
+  readable even if its phrase is later added to the list.
 
 ## Development Setup
 
@@ -158,6 +323,16 @@ All dev tooling is unified under `mise run`:
 | `mise run format:check` | Check formatting without changes |
 | `mise run typecheck` | Run mypy strict type checking |
 | `mise run hooks` | Run all pre-commit hooks manually |
+| `mise run chart` | Start a protected `chart` session (also `observe`, `interpret`, `read`) |
 | `mise run print -- --start 2026 --years 6` | Generate printable PDF calendars |
 
 Run `mise tasks` to see the full list.
+
+### CI notes
+
+The release compatibility workflow (`.github/workflows/release-check.yml`)
+currently runs its macOS job on `macos-15-intel` rather than `macos-latest`
+(`arm64`) to avoid GitHub-hosted macOS `arm64` runner queue timeouts.
+GitHub plans to deprecate macOS 15 Intel runners in August 2027 and retire
+them in November 2027; switch that matrix entry back to a current Apple
+Silicon runner (such as `macos-latest`) before then.

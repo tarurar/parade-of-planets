@@ -6,12 +6,29 @@ description = "Install package in editable mode with dev dependencies"
 run = "pip install -e '.[print]' && pip install pytest pytest-cov mypy ruff pre-commit"
 
 [tasks.test]
-description = "Run tests with coverage"
-run = "python -m pytest tests/"
+description = "Run full test suite with coverage (includes real 2 GiB release checks)"
+run = "python -c \"import subprocess, sys; args = [sys.executable, '-m', 'pytest', 'tests/']; args += ['--cov-fail-under=75'] if sys.platform == 'win32' else []; raise SystemExit(subprocess.call(args))\""
+
+[tasks."test:fast"]
+description = "Run fast development tests, excluding @pytest.mark.release checks"
+run = "python -c \"import subprocess, sys; args = [sys.executable, '-m', 'pytest', 'tests/', '-m', 'not release']; args += ['--cov-fail-under=75'] if sys.platform == 'win32' else []; raise SystemExit(subprocess.call(args))\""
 
 [tasks."test:single"]
 description = "Run a single test by pattern, e.g. mise run test:single -- RoundTrip"
 run = "python -m pytest tests/ -k \"{{arg(name='pattern')}}\" -v --no-cov"
+
+[tasks."release-check"]
+description = "Run full host-OS release verification (all 3 OSes require the CI matrix)"
+run = [
+    "ruff check .",
+    "ruff format --check .",
+    "mypy parade/",
+    "mypy --platform linux parade/",
+    "mypy --platform darwin parade/",
+    "mypy --platform win32 parade/",
+    "python -c \"import subprocess, sys; args = [sys.executable, '-m', 'pytest', 'tests/']; args += ['--cov-fail-under=75'] if sys.platform == 'win32' else []; raise SystemExit(subprocess.call(args))\"",
+    "python -m tests.release_gate",
+]
 
 [tasks.lint]
 description = "Run ruff linter"
@@ -46,22 +63,22 @@ description = "Install pre-commit hooks into git"
 run = "pre-commit install"
 
 [tasks.observe]
-description = "Observe a celestial body's phase, e.g. mise run observe -- --body a --epoch 2026 --cycle 3 --constant secret"
+description = "Observe the phase of one celestial body in a protected terminal session"
 run = "python -m parade observe"
 raw = true
 
 [tasks.interpret]
-description = "Interpret a phase observation, e.g. mise run interpret -- --phase 17 --epoch 2026 --cycle 3 --constant secret"
+description = "Interpret one marked phase in a protected terminal session"
 run = "python -m parade interpret"
 raw = true
 
 [tasks.chart]
-description = "Chart a constellation, e.g. mise run chart -- --constellation hello --epoch 2026 --constant secret"
+description = "Chart a constellation in a protected terminal session"
 run = "python -m parade chart"
 raw = true
 
 [tasks.read]
-description = "Read a constellation chart, e.g. mise run read -- --phases 17,5,22,11,3 --epoch 2026 --constant secret"
+description = "Read a marked chart in a protected terminal session"
 run = "python -m parade read"
 raw = true
 

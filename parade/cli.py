@@ -1,182 +1,278 @@
-"""Parade of Planets — command-line orbital phase calculator."""
+"""Parade of Planets — command-line observatory.
+
+Observation commands take no arguments: the observer types every entry
+into a protected terminal session, which starts only once the terminal
+confirms its alternate screen and, separately, hidden input. A mistyped
+launch can still carry a private entry, so no diagnostic ever repeats the
+command line.
+
+However a session ends, leaving it restores the terminal: on completion,
+on cancellation with Ctrl-C or Ctrl-D, on a termination request from the
+system and on an unexpected failure.
+"""
 
 from __future__ import annotations
 
-import argparse
-import json
+import contextlib
+import os
+import signal
 import sys
+import textwrap
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from types import FrameType, TracebackType
+from typing import Any, NoReturn, Self
 
-from parade.ephemeris import render_ephemeris
-from parade.observatory import (
-    chart_constellation,
-    interpret_phase,
-    observe_phase,
-    read_constellation_chart,
+from parade.errors import ParadeError
+from parade.terminal import ProtectedTerminal, TerminalBackend, system_terminal
+
+_LAUNCH_FAILED = 2
+_OBSERVATION_FAILED = 1
+_OBSERVATION_CANCELLED = 130
+_TERMINATION_SIGNALS: tuple[int, ...] = tuple(
+    sig for name in ("SIGTERM", "SIGHUP", "SIGQUIT", "SIGBREAK") if (sig := getattr(signal, name, None)) is not None
 )
-from parade.signature import is_weak_gravitational_constant
+_GUARDED_SIGNALS: tuple[int, ...] = (*_TERMINATION_SIGNALS, signal.SIGINT)
 
-_MONTH_NAMES = [
-    "",
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-]
+_NO_COMMAND = "Choose an observation command. Run 'parade --help' to see them."
+_UNKNOWN_COMMAND = "Unknown command or option. Run 'parade --help' to see the observation commands."
+_UNEXPECTED_ARGUMENTS = (
+    "Observation commands take no arguments. The observatory asks for each entry in a protected terminal session."
+)
+_UNEXPECTED_FAILURE = "Unexpected failure. The observatory stopped."
+_CANCELLED = "Observation cancelled."
 
-
-def main(argv: list[str] | None = None) -> None:
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-
-    if not hasattr(args, "handler"):
-        parser.print_help()
-        sys.exit(1)
-
-    if hasattr(args, "constant") and is_weak_gravitational_constant(args.constant):
-        print(
-            "⚠ Weak gravitational constant detected — orbital predictions may be unstable",
-            file=sys.stderr,
-        )
-
-    args.handler(args)
+_HELP_WIDTH = 72
+_HELP_OPTIONS = "options:\n  -h, --help  Show this help and exit."
+_INTRODUCTION = "Chart a constellation on a paper ephemeris and read it back later with your gravitational constant."
+_PRIVACY = (
+    "Commands take no other arguments. Each command asks for the orbital model printed on the ephemeris, "
+    "the epoch, the gravitational constant and your observations in a protected terminal session, "
+    "so none of them appears on the command line. Print blank ephemerides with parade-print."
+)
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="parade",
-        description="Parade of Planets — orbital phase calculator. "
-        "Computes celestial body phase alignments within "
-        "planetary cycles for a given epoch.",
+class _TerminationRequested(BaseException):
+    """The system asked the observatory to stop. Like Ctrl-C, no handler for ordinary failures catches it."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+@dataclass(frozen=True)
+class _Command:
+    summary: str
+    entries: str
+
+
+_COMMANDS = {
+    "observe": _Command(
+        summary="Find the phase of one celestial body in a chosen cycle.",
+        entries="In a protected terminal session, enter the orbital model printed on the ephemeris, the epoch, "
+        "the cycle, the gravitational constant and one celestial body: a lowercase letter from a to z, "
+        "or a space for a void. The observatory shows the phase to circle in that cycle.",
+    ),
+    "interpret": _Command(
+        summary="Find the celestial body at one phase in a chosen cycle.",
+        entries="In a protected terminal session, enter the orbital model printed on the ephemeris, the epoch, "
+        "the cycle, the gravitational constant and one marked phase. The observatory shows the celestial "
+        "body for that day, which may be a void. Use it to read March alone when the January and February "
+        "marks are missing.",
+    ),
+    "chart": _Command(
+        summary="List one phase per cycle for each constellation in a series.",
+        entries="In a protected terminal session, enter the orbital model printed on the ephemeris, the first "
+        "epoch and the gravitational constant, then one constellation of one to twelve celestial bodies "
+        'per epoch. Each body, including a void, takes one cycle starting in January: "cat" takes one '
+        "phase each in January, February and March. An empty line ends the series.",
+    ),
+    "read": _Command(
+        summary="Recover the constellation from each chart in a series.",
+        entries="In a protected terminal session, enter the orbital model printed on the ephemeris, the first "
+        "epoch and the gravitational constant, then the marked phases of one chart per epoch, starting in "
+        "January and separated by commas, such as 24,9,9. Enter ? for an unreadable mark and - for a "
+        "missing chart. An empty line shows the observation results.",
+    ),
+}
+
+
+def main(argv: Sequence[str] | None = None, *, terminal: Callable[[], TerminalBackend] = system_terminal) -> int:
+    """Run the observatory on the observer's ``terminal`` and return the process exit status."""
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    try:
+        return _launch(arguments, terminal)
+    except _TerminationRequested as error:
+        return _report(_CANCELLED, 128 + error.signum)
+    except ParadeError as error:
+        return _report(str(error) or _UNEXPECTED_FAILURE, _OBSERVATION_FAILED)
+    except (KeyboardInterrupt, EOFError):
+        return _report(_CANCELLED, _OBSERVATION_CANCELLED)
+    except Exception:
+        return _report(_UNEXPECTED_FAILURE, _OBSERVATION_FAILED)
+
+
+def _launch(arguments: list[str], terminal: Callable[[], TerminalBackend]) -> int:
+    match arguments:
+        case []:
+            return _report(_NO_COMMAND, _LAUNCH_FAILED)
+        case ["-h" | "--help"]:
+            return _show(_overview())
+        case [name] if name in _COMMANDS:
+            _run_session(name, terminal)
+            return 0
+        case [name, "-h" | "--help"] if name in _COMMANDS:
+            return _show(_command_help(name, _COMMANDS[name]))
+        case [name, *_] if name in _COMMANDS:
+            return _report(_UNEXPECTED_ARGUMENTS, _LAUNCH_FAILED)
+        case _:
+            return _report(_UNKNOWN_COMMAND, _LAUNCH_FAILED)
+
+
+def _run_session(name: str, terminal: Callable[[], TerminalBackend]) -> None:
+    run = _session(name)
+    with (
+        # A signal can arrive before __exit__ runs its first line; closing then still restores the handlers
+        # and the terminal.
+        contextlib.closing(_TerminationGuard()) as guard,
+        guard as termination,
+        contextlib.closing(ProtectedTerminal(terminal(), cleanup_guard=termination.defer)) as protected,
+        protected,
+    ):
+        run(protected)
+
+
+def _session(name: str) -> Callable[[ProtectedTerminal], None]:
+    """Load the sessions only here, so a broken dependency affects no help and is reported without a traceback."""
+    from parade.session import run_chart, run_interpret, run_observe, run_read
+
+    return {"observe": run_observe, "interpret": run_interpret, "chart": run_chart, "read": run_read}[name]
+
+
+class _TerminationGuard:
+    """Turn a termination request or Ctrl-C into an exception, deferring it while the terminal is restored.
+
+    The handler in place before stays out of the session and returns afterwards.
+    """
+
+    def __init__(self) -> None:
+        self._previous: dict[int, Any] = {}
+        self._deferred = False
+        self._pending_signum: int | None = None
+
+    def __enter__(self) -> Self:
+        try:
+            # A signal arriving partway makes _handle ignore every guarded signal, so save them all first.
+            self._previous = {sig: signal.getsignal(sig) for sig in _GUARDED_SIGNALS}
+            for sig in _GUARDED_SIGNALS:
+                signal.signal(sig, self._handle)
+            return self
+        except BaseException:
+            self._restore_handlers()
+            raise
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        try:
+            self._restore_handlers()
+        except BaseException:
+            self._restore_handlers()  # _handle interrupted the first attempt and left every guarded signal ignored.
+            raise
+
+    def close(self) -> None:
+        """Put the earlier handlers back if a signal kept ``__exit__`` from starting. Otherwise change nothing."""
+        self._restore_handlers()
+
+    def _restore_handlers(self) -> None:
+        for sig, handler in self._previous.items():
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+
+    @contextlib.contextmanager
+    def defer(self) -> Iterator[None]:
+        self._deferred = True
+        try:
+            yield
+        finally:
+            self._deferred = False
+            pending, self._pending_signum = self._pending_signum, None
+        if pending is not None:
+            _raise_signal(pending)
+
+    def _handle(self, signum: int, frame: FrameType | None) -> None:
+        for sig in _GUARDED_SIGNALS:
+            signal.signal(sig, signal.SIG_IGN)  # A repeated request must not interrupt the restoration.
+        if self._deferred:
+            self._pending_signum = signum
+            return
+        _raise_signal(signum)
+
+
+def _raise_signal(signum: int) -> NoReturn:
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise _TerminationRequested(signum)
+
+
+def _overview() -> str:
+    commands = "\n".join(f"  {name:<10} {command.summary}" for name, command in _COMMANDS.items())
+    return (
+        "usage: parade <command>\n"
+        "       parade [<command>] --help\n\n"
+        f"{_fill(_INTRODUCTION)}\n\n"
+        f"commands:\n{commands}\n\n"
+        f"{_HELP_OPTIONS}\n\n"
+        f"{_fill(_PRIVACY)}\n"
     )
-    subparsers = parser.add_subparsers(title="commands")
-
-    _add_observe_parser(subparsers)
-    _add_interpret_parser(subparsers)
-    _add_chart_parser(subparsers)
-    _add_read_parser(subparsers)
-
-    return parser
 
 
-def _add_observe_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    p = subparsers.add_parser(
-        "observe",
-        help="Observe the orbital phase of a celestial body",
-        description="Calculate which phase (day) a celestial body reaches during a given epoch and cycle.",
+def _command_help(name: str, command: _Command) -> str:
+    return (
+        f"usage: parade {name}\n"
+        f"       parade {name} --help\n\n"
+        f"{_fill(command.summary)}\n\n"
+        f"{_fill(command.entries)}\n\n"
+        f"{_HELP_OPTIONS}\n"
     )
-    p.add_argument("--body", "-b", required=True, help="Celestial body to observe")
-    p.add_argument("--epoch", "-y", type=int, required=True, help="Epoch (year)")
-    p.add_argument("--cycle", "-c", type=int, required=True, help="Cycle (1–12)")
-    p.add_argument("--constant", "-g", required=True, help="Gravitational constant")
-    p.add_argument("--format", "-f", choices=["text", "json"], default="text")
-    p.set_defaults(handler=_handle_observe)
 
 
-def _add_interpret_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    p = subparsers.add_parser(
-        "interpret",
-        help="Interpret a phase observation",
-        description="Determine which celestial body corresponds to an observed phase in a given epoch and cycle.",
-    )
-    p.add_argument("--phase", "-p", type=int, required=True, help="Phase (day)")
-    p.add_argument("--epoch", "-y", type=int, required=True, help="Epoch (year)")
-    p.add_argument("--cycle", "-c", type=int, required=True, help="Cycle (1–12)")
-    p.add_argument("--constant", "-g", required=True, help="Gravitational constant")
-    p.add_argument("--format", "-f", choices=["text", "json"], default="text")
-    p.set_defaults(handler=_handle_interpret)
+def _fill(paragraph: str) -> str:
+    return textwrap.fill(paragraph, width=_HELP_WIDTH)
 
 
-def _add_chart_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    p = subparsers.add_parser(
-        "chart",
-        help="Chart a constellation's orbital phases",
-        description="Calculate phase alignments for each body in a constellation across the cycles of an epoch.",
-    )
-    p.add_argument(
-        "--constellation",
-        "-n",
-        required=True,
-        help="Constellation to chart (max 12 bodies)",
-    )
-    p.add_argument("--epoch", "-y", type=int, required=True, help="Epoch (year)")
-    p.add_argument("--constant", "-g", required=True, help="Gravitational constant")
-    p.add_argument("--format", "-f", choices=["text", "json"], default="text")
-    p.add_argument(
-        "--ephemeris",
-        "-e",
-        action="store_true",
-        help="Display full visual ephemeris grids",
-    )
-    p.add_argument(
-        "--no-color",
-        dest="no_color",
-        action="store_true",
-        help="Disable ANSI color codes in ephemeris output",
-    )
-    p.set_defaults(handler=_handle_chart)
+def _show(text: str) -> int:
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError:  # A closed pipe is a BrokenPipeError, but on Windows it can be another OSError.
+        discard_unwritten_output()
+        raise
+    return 0
 
 
-def _add_read_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    p = subparsers.add_parser(
-        "read",
-        help="Read a constellation chart",
-        description="Interpret a sequence of phase observations to recover the original constellation.",
-    )
-    p.add_argument(
-        "--phases",
-        "-p",
-        required=True,
-        help="Comma-separated phase values",
-    )
-    p.add_argument("--epoch", "-y", type=int, required=True, help="Epoch (year)")
-    p.add_argument("--constant", "-g", required=True, help="Gravitational constant")
-    p.add_argument("--format", "-f", choices=["text", "json"], default="text")
-    p.set_defaults(handler=_handle_read)
+def discard_unwritten_output() -> None:
+    """Send what standard output refused to the null device, or Python would fail on it again while exiting."""
+    if sys.stdout is None:
+        return
+    try:
+        target = sys.stdout.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except (AttributeError, OSError, ValueError):
+        return
+    if devnull == target:
+        return
+    try:
+        with contextlib.suppress(OSError):
+            os.dup2(devnull, target)
+    finally:
+        os.close(devnull)
 
 
-def _handle_observe(args: argparse.Namespace) -> None:
-    day = observe_phase(args.body, args.epoch, args.cycle, args.constant)
-    if args.format == "json":
-        print(json.dumps({"phase": day}))
-    else:
-        print(f"Phase: {day}")
-
-
-def _handle_interpret(args: argparse.Namespace) -> None:
-    body = interpret_phase(args.phase, args.epoch, args.cycle, args.constant)
-    display = "void" if body == " " else body
-    if args.format == "json":
-        print(json.dumps({"celestial_body": body}))
-    else:
-        print(f"Celestial body: {display}")
-
-
-def _handle_chart(args: argparse.Namespace) -> None:
-    chart = chart_constellation(args.constellation, args.epoch, args.constant)
-    if args.format == "json":
-        print(json.dumps({"chart": [{"cycle": c, "phase": p} for c, p in chart]}))
-    elif args.ephemeris:
-        use_color = not args.no_color
-        print(render_ephemeris(args.epoch, chart, use_color=use_color))
-    else:
-        print(f"Ephemeris for epoch {args.epoch}:")
-        for cycle, phase in chart:
-            month = _MONTH_NAMES[cycle]
-            print(f"  Cycle {cycle:2d} ({month:>9s}):  phase {phase}")
-
-
-def _handle_read(args: argparse.Namespace) -> None:
-    phases = [int(p.strip()) for p in args.phases.split(",")]
-    word = read_constellation_chart(phases, args.epoch, args.constant)
-    if args.format == "json":
-        print(json.dumps({"constellation": word}))
-    else:
-        print(f"Constellation: {word}")
+def _report(message: str, status: int) -> int:
+    if sys.stderr is not None:
+        with contextlib.suppress(OSError, ValueError, KeyboardInterrupt):
+            print(message, file=sys.stderr)
+    return status
