@@ -3,11 +3,15 @@
 import calendar
 import math
 
+from reportlab import rl_config
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.pdfgen.canvas import Canvas
 
 from parade.print._range import validate_epoch_range as validate_epoch_range
+
+# Some CUPS versions print blank pages when a stream combines ASCII85 with Flate.
+rl_config.useA85 = 0
 
 _MONTH_ABBR = [
     "",
