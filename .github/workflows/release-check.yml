@@ -33,10 +33,10 @@ jobs:
             cov_fail_under: 75
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -68,7 +68,7 @@ jobs:
 
       - name: Upload coverage data artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-${{ matrix.expected_platform }}
           path: .coverage.${{ matrix.expected_platform }}
@@ -77,7 +77,7 @@ jobs:
 
       - name: Upload release summary artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-summary-${{ matrix.expected_platform }}
           path: release-summary-${{ matrix.expected_platform }}.json
@@ -90,10 +90,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -102,7 +102,7 @@ jobs:
 
       - name: Download release summary artifacts
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-summary-*
           path: release-summaries
@@ -110,7 +110,7 @@ jobs:
 
       - name: Download coverage artifacts
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: coverage-*
           path: coverage-data
